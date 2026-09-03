@@ -70,10 +70,34 @@ func TestScanCmd(t *testing.T) {
 		if flags.Lookup("group-by") == nil {
 			t.Error("Expected --group-by flag")
 		}
+		// Scan-output flags were relocated from rootCmd to scanCmd (PPSC-1009) to
+		// keep them out of non-scan command help. They must remain available to
+		// the scan subtree.
+		for _, name := range []string{"format", "no-progress", "fail-on", "exit-code", "page-limit"} {
+			if flags.Lookup(name) == nil {
+				t.Errorf("Expected --%s flag on scanCmd", name)
+			}
+		}
 	})
 }
 
 func TestScanRepoCmd(t *testing.T) {
+	// Progress stays suppressed: the spinner's ANSI/carriage-return frames corrupt
+	// gotestsum's go-test-json PASS-line parser, producing false "failures" under
+	// `make test` even when `go test` passes. The subtest that reached a real scan
+	// (and drove most of that output) is gone, but the negative-path subtests below
+	// still construct a scanner, so keep the guard.
+	originalNoProgress := noProgress
+	noProgress = true
+	t.Cleanup(func() { noProgress = originalNoProgress })
+
+	// The credential globals these subtests clear are not the only auth input:
+	// getAuthProvider first consults the stored SSO session, which the token store
+	// resolves from the home directory keyed by the resolved base URL. A developer
+	// with a session for the environment under test would otherwise authenticate
+	// successfully and defeat every "fails without <credential>" assertion.
+	isolateHomeDir(t)
+
 	t.Run("repo command exists", func(t *testing.T) {
 		if scanRepoCmd == nil {
 			t.Fatal("scanRepoCmd should not be nil")
@@ -83,10 +107,12 @@ func TestScanRepoCmd(t *testing.T) {
 		}
 	})
 
-	t.Run("repo command requires exactly one arg", func(t *testing.T) {
+	t.Run("repo command accepts zero or one arg", func(t *testing.T) {
+		// PPSC-1006 #18: the path is optional and defaults to "." in RunE, so
+		// MaximumNArgs(1) accepts zero args; only two or more are rejected.
 		err := scanRepoCmd.Args(scanRepoCmd, []string{})
-		if err == nil {
-			t.Error("Expected error when no args provided")
+		if err != nil {
+			t.Errorf("Expected no error when no args provided (path defaults to '.'), got %v", err)
 		}
 
 		err = scanRepoCmd.Args(scanRepoCmd, []string{"path1", "path2"})
@@ -150,24 +176,65 @@ func TestScanRepoCmd(t *testing.T) {
 		}
 	})
 
-	t.Run("repo command fails without base URL", func(t *testing.T) {
-		token = testToken
-		tenantID = testTenantID
-		useDev = false
-		defer func() {
-			token = ""
-			tenantID = ""
-			useDev = false
-		}()
+	// NOTE: a "repo command fails without base URL" subtest was removed here (and
+	// the equivalent one in TestScanImageCmd). It asserted an unreachable state:
+	// getAPIBaseURL has no unconfigured case — with useDev=false and no
+	// ARMIS_API_URL it falls through to the hardcoded productionBaseURL. So the
+	// subtest set VALID credentials and ran a real scan against
+	// https://moose.armis.com, uploading a tarball and polling it for ~20s. It
+	// "passed" in CI only because the mock token is rejected there, coincidentally
+	// producing the error it demanded; on a developer machine with a stored
+	// session the scan SUCCEEDS and the assertion fires. The invariant actually
+	// worth pinning is that the base URL always resolves, which
+	// TestGetAPIBaseURL_AlwaysResolves covers without touching the network.
+}
 
-		err := scanRepoCmd.RunE(scanRepoCmd, []string{t.TempDir()})
-		if err == nil {
-			t.Error("Expected error when base URL not configured")
-		}
-	})
+// TestGetAPIBaseURL_AlwaysResolves pins the invariant that replaced the removed
+// "fails without base URL" subtests: every resolution path yields a non-empty
+// URL, so there is no "base URL not configured" state for a command to fail on.
+// A regression that let this return "" would send requests to a relative/empty
+// host instead of erroring, which is exactly why it is worth a test — but it is
+// a pure function check, not a scan.
+func TestGetAPIBaseURL_AlwaysResolves(t *testing.T) {
+	origDev, origRegion := useDev, region
+	t.Cleanup(func() { useDev, region = origDev, origRegion })
+
+	cases := []struct {
+		name     string
+		envURL   string
+		dev      bool
+		region   string
+		wantHost string // exact expected value, "" = only assert non-empty
+	}{
+		{name: "explicit ARMIS_API_URL wins", envURL: "http://localhost:8080", wantHost: "http://localhost:8080"},
+		{name: "dev flag", dev: true, wantHost: devBaseURL},
+		{name: "region pinned", region: "eu1"},
+		{name: "unknown region falls back to a real host", region: "not-a-region"},
+		{name: "nothing configured falls back to production", wantHost: productionBaseURL},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ARMIS_API_URL", tc.envURL)
+			useDev, region = tc.dev, tc.region
+
+			got := getAPIBaseURL()
+			if got == "" {
+				t.Fatal("getAPIBaseURL returned an empty URL; commands would target an empty host")
+			}
+			if tc.wantHost != "" && got != tc.wantHost {
+				t.Errorf("getAPIBaseURL() = %q, want %q", got, tc.wantHost)
+			}
+		})
+	}
 }
 
 func TestScanImageCmd(t *testing.T) {
+	// Isolate the home directory for the same reason as TestScanRepoCmd: a stored
+	// SSO session would satisfy getAuthProvider and defeat the "fails without
+	// <credential>" subtests below.
+	isolateHomeDir(t)
+
 	t.Run("image command exists", func(t *testing.T) {
 		if scanImageCmd == nil {
 			t.Fatal("scanImageCmd should not be nil")
@@ -251,21 +318,10 @@ func TestScanImageCmd(t *testing.T) {
 		}
 	})
 
-	t.Run("image command fails without base URL", func(t *testing.T) {
-		token = testToken
-		tenantID = testTenantID
-		useDev = false
-		defer func() {
-			token = ""
-			tenantID = ""
-			useDev = false
-		}()
-
-		err := scanImageCmd.RunE(scanImageCmd, []string{"alpine:latest"})
-		if err == nil {
-			t.Error("Expected error when base URL not configured")
-		}
-	})
+	// NOTE: an "image command fails without base URL" subtest was removed here.
+	// See the note in TestScanRepoCmd: it asserted an unreachable state and ran a
+	// real scan against production. TestGetAPIBaseURL_AlwaysResolves pins the
+	// invariant instead.
 
 	t.Run("image command fails with invalid page limit", func(t *testing.T) {
 		token = testToken
@@ -291,6 +347,7 @@ func TestScanPersistentPreRunE(t *testing.T) {
 	// Save original values
 	originalFormat := format
 	originalGroupBy := groupBy
+	originalSBOMFormat := sbomFormat
 	originalColorFlag := colorFlag
 	originalThemeFlag := themeFlag
 	originalNoUpdateCheck := noUpdateCheck
@@ -298,6 +355,7 @@ func TestScanPersistentPreRunE(t *testing.T) {
 	t.Cleanup(func() {
 		format = originalFormat
 		groupBy = originalGroupBy
+		sbomFormat = originalSBOMFormat
 		colorFlag = originalColorFlag
 		themeFlag = originalThemeFlag
 		noUpdateCheck = originalNoUpdateCheck
@@ -414,6 +472,55 @@ func TestScanPersistentPreRunE(t *testing.T) {
 		}
 	})
 
+	t.Run("valid sbom-format cyclonedx", func(t *testing.T) {
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		sbomFormat = "cyclonedx"
+
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Errorf("expected no error for valid sbom-format 'cyclonedx', got: %v", err)
+		}
+	})
+
+	t.Run("valid sbom-format spdx", func(t *testing.T) {
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		sbomFormat = "spdx"
+
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Errorf("expected no error for valid sbom-format 'spdx', got: %v", err)
+		}
+	})
+
+	t.Run("sbom-format is normalized to lowercase", func(t *testing.T) {
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		sbomFormat = "SPDX"
+
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Errorf("expected no error for 'SPDX', got: %v", err)
+		}
+		if sbomFormat != "spdx" {
+			t.Errorf("expected sbomFormat normalized to 'spdx', got: %q", sbomFormat)
+		}
+	})
+
+	t.Run("invalid sbom-format returns error", func(t *testing.T) {
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		sbomFormat = testInvalidValue
+
+		err := scanCmd.PersistentPreRunE(scanCmd, []string{})
+		if err == nil {
+			t.Error("expected error for invalid sbom-format 'invalid'")
+		}
+		if err != nil && !testutil.ContainsSubstring(err.Error(), "invalid --sbom-format value") {
+			t.Errorf("error message should contain 'invalid --sbom-format value', got: %v", err)
+		}
+		// Reset to a valid value so later subtests aren't affected.
+		sbomFormat = "cyclonedx"
+	})
+
 	t.Run("chains to root PreRunE", func(t *testing.T) {
 		// Test that root's color validation is called
 		format = testFormatHuman
@@ -426,6 +533,76 @@ func TestScanPersistentPreRunE(t *testing.T) {
 		}
 		if err != nil && !testutil.ContainsSubstring(err.Error(), "invalid --color value") {
 			t.Errorf("expected error from root PreRunE, got: %v", err)
+		}
+	})
+
+	// --fail-on is validated in PersistentPreRunE (PPSC-1006 #17) so a typo surfaces
+	// as a flag error before auth, not as a silent default after auth succeeds.
+	t.Run("fail-on", func(t *testing.T) {
+		originalFailOn := failOn
+		t.Cleanup(func() { failOn = originalFailOn })
+
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		colorFlag = testColorAuto
+
+		t.Run("valid uppercase passes", func(t *testing.T) {
+			failOn = []string{"HIGH", "CRITICAL"}
+			if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+				t.Errorf("expected no error for valid --fail-on, got: %v", err)
+			}
+		})
+
+		t.Run("lowercase accepted and normalized in place", func(t *testing.T) {
+			failOn = []string{"medium"}
+			if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+				t.Errorf("expected lowercase --fail-on to be accepted, got: %v", err)
+			}
+			if failOn[0] != "MEDIUM" {
+				t.Errorf("expected --fail-on normalized to MEDIUM, got: %q", failOn[0])
+			}
+		})
+
+		t.Run("typo returns error", func(t *testing.T) {
+			failOn = []string{"HIGHT"}
+			err := scanCmd.PersistentPreRunE(scanCmd, []string{})
+			if err == nil {
+				t.Error("expected error for invalid --fail-on 'HIGHT'")
+			}
+			if err != nil && !testutil.ContainsSubstring(err.Error(), "invalid severity level") {
+				t.Errorf("error should mention 'invalid severity level', got: %v", err)
+			}
+		})
+	})
+
+	// --sbom-output/--vex-output without their generation flags is a non-fatal
+	// warning, now emitted before auth (PPSC-1006 #25). The pre-run must still
+	// succeed (no error) on this path.
+	t.Run("sbom/vex output without generation flag warns but does not error", func(t *testing.T) {
+		originalFailOn := failOn
+		originalSBOMOutput := sbomOutput
+		originalVEXOutput := vexOutput
+		originalGenerateSBOM := generateSBOM
+		originalGenerateVEX := generateVEX
+		t.Cleanup(func() {
+			failOn = originalFailOn
+			sbomOutput = originalSBOMOutput
+			vexOutput = originalVEXOutput
+			generateSBOM = originalGenerateSBOM
+			generateVEX = originalGenerateVEX
+		})
+
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		colorFlag = testColorAuto
+		failOn = []string{"CRITICAL"}
+		sbomOutput = "sbom.json"
+		vexOutput = "vex.json"
+		generateSBOM = false
+		generateVEX = false
+
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Errorf("expected no error on misuse-warning path, got: %v", err)
 		}
 	})
 }
@@ -449,26 +626,19 @@ func TestRootCmd(t *testing.T) {
 		if flags.Lookup("dev") == nil {
 			t.Error("Expected --dev flag")
 		}
-		if flags.Lookup("format") == nil {
-			t.Error("Expected --format flag")
-		}
-		if flags.Lookup("no-progress") == nil {
-			t.Error("Expected --no-progress flag")
-		}
-		if flags.Lookup("fail-on") == nil {
-			t.Error("Expected --fail-on flag")
-		}
-		if flags.Lookup("exit-code") == nil {
-			t.Error("Expected --exit-code flag")
-		}
 		if flags.Lookup("tenant-id") == nil {
 			t.Error("Expected --tenant-id flag")
 		}
-		if flags.Lookup("page-limit") == nil {
-			t.Error("Expected --page-limit flag")
-		}
 		if flags.Lookup("debug") == nil {
 			t.Error("Expected --debug flag")
+		}
+		// Scan-output flags (--format, --no-progress, --fail-on, --exit-code,
+		// --page-limit) were relocated to scanCmd (PPSC-1009) and must NOT remain
+		// root persistent flags, so they stay out of non-scan command help.
+		for _, name := range []string{"format", "no-progress", "fail-on", "exit-code", "page-limit"} {
+			if flags.Lookup(name) != nil {
+				t.Errorf("--%s should be scoped to scanCmd, not rootCmd", name)
+			}
 		}
 	})
 

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/api"
-	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/cmd/cmdutil"
 	"github.com/ArmisSecurity/armis-cli/internal/output"
 	"github.com/ArmisSecurity/armis-cli/internal/scan"
@@ -30,12 +29,19 @@ var scanRepoCmd = &cobra.Command{
   $ armis-cli scan repo . --format json
   $ armis-cli scan repo . --format sarif --fail-on HIGH,CRITICAL
   $ armis-cli scan repo . --sbom --sbom-output sbom.json
+  $ armis-cli scan repo . --sbom --sbom-format spdx
   $ armis-cli scan repo . --changed
   $ armis-cli scan repo . --changed=staged
   $ armis-cli scan repo . --changed=main`,
-	Args: cobra.ExactArgs(1),
+	// MaximumNArgs(1) (not ExactArgs(1)) makes the `[path]` in Use honest: the path
+	// is optional and defaults to the current directory, matching every example and
+	// `scan image`'s arg handling.
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repoPath := args[0]
+		repoPath := "."
+		if len(args) > 0 {
+			repoPath = args[0]
+		}
 
 		// Validate path exists and is a directory before making network calls
 		// armis:ignore cwe:22 reason:os.Stat is read-only existence check; path is from direct CLI arg, not untrusted input
@@ -50,9 +56,16 @@ var scanRepoCmd = &cobra.Command{
 			return fmt.Errorf("path is not a directory: %s", repoPath)
 		}
 
-		authProvider, err := getAuthProvider()
+		authProvider, err := getAuthProvider(cmd.Context())
 		if err != nil {
 			return err
+		}
+		// Defensive nil-check. getAuthProvider returns (nil, err) on
+		// failure and (non-nil, nil) on success — the explicit guard
+		// here exists so a future refactor can't silently slip a nil
+		// past the err check and crash the API client constructor.
+		if authProvider == nil {
+			return fmt.Errorf("internal error: nil auth provider")
 		}
 
 		tid, err := authProvider.GetTenantID(cmd.Context())
@@ -70,26 +83,25 @@ var scanRepoCmd = &cobra.Command{
 			return err
 		}
 
-		baseURL := getAPIBaseURL()
-		client, err := api.NewClient(baseURL, authProvider, debug, time.Duration(uploadTimeout)*time.Minute)
+		baseURL := resolveDataPlaneURL(cmd.Context(), authProvider)
+		client, err := api.NewClient(baseURL, authProvider, debug, time.Duration(uploadTimeout)*time.Minute,
+			clientOptionsForBaseURL(baseURL)...)
 		if err != nil {
 			return fmt.Errorf("failed to create API client: %w", err)
 		}
 		scanTimeoutDuration := time.Duration(scanTimeout) * time.Minute
 		scanner := repo.NewScanner(client, noProgress, tid, limit, includeTests, scanTimeoutDuration, includeNonExploitable)
+		if pollInterval > 0 {
+			scanner = scanner.WithPollInterval(pollInterval)
+		}
 
-		// Warn if output paths are specified without the corresponding generation flags
-		if sbomOutput != "" && !generateSBOM {
-			cli.PrintWarning("--sbom-output is ignored without --sbom flag")
-		}
-		if vexOutput != "" && !generateVEX {
-			cli.PrintWarning("--vex-output is ignored without --vex flag")
-		}
+		warnOnUnusedSBOMVEXFlags()
 
 		// Configure SBOM/VEX options if any flags are set
 		if generateSBOM || generateVEX {
 			sbomVEXOpts := &scan.SBOMVEXOptions{
 				GenerateSBOM: generateSBOM,
+				SBOMFormat:   sbomFormat,
 				GenerateVEX:  generateVEX,
 				SBOMOutput:   sbomOutput,
 				VEXOutput:    vexOutput,
@@ -97,16 +109,26 @@ var scanRepoCmd = &cobra.Command{
 			scanner = scanner.WithSBOMVEXOptions(sbomVEXOpts)
 		}
 
+		// Enable best-effort git-hint detection (repo_name / git_sha / origin_sha)
+		// for incremental-scan baseline resolution — but only for a full-repo-root
+		// upload. A --changed or --include-files partial upload is not a faithful
+		// whole-repo snapshot, so a full-repo baseline diff against it would be
+		// meaningless; skip detection entirely in those modes. DetectGitHints
+		// additionally verifies the target is the repository root.
+		if len(includeFiles) == 0 && !cmd.Flags().Changed("changed") {
+			scanner = scanner.WithGitHints()
+		}
+
 		// Handle --include-files flag for targeted file scanning
 		// Security: Path traversal protection is enforced by ParseFileList which
 		// validates all paths using SafeJoinPath to ensure they don't escape the
 		// repository root. Invalid or traversal paths are rejected with an error.
 		if len(includeFiles) > 0 {
-			absPath, err := filepath.Abs(repoPath)
+			absPath, err := filepath.Abs(repoPath) // armis:ignore cwe:770 reason:no bound needed here, this only resolves a path; scanner flags this line but the actual MaxFiles=1000 bound is enforced by ParseFileList below
 			if err != nil {
 				return fmt.Errorf("failed to resolve path: %w", err)
 			}
-			// armis:ignore cwe:22 reason:absPath resolved via filepath.Abs() on line 104; ParseFileList validates paths via SafeJoinPath
+			// armis:ignore cwe:22 cwe:770 reason:absPath is derived from filepath.Abs() immediately above; ParseFileList validates paths via SafeJoinPath and enforces MaxFiles=1000
 			fileList, err := repo.ParseFileList(absPath, includeFiles)
 			if err != nil {
 				return fmt.Errorf("invalid --include-files: %w", err)

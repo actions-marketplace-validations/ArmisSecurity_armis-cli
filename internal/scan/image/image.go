@@ -29,6 +29,11 @@ const (
 	podmanBinary = "podman"
 )
 
+// ErrRuntimeNotFound is returned when neither Docker nor Podman is available to
+// export an image. The message names the problem, the cause, and the fixes:
+// install a runtime or start its daemon, or bypass the daemon entirely with --tarball.
+var ErrRuntimeNotFound = errors.New("container runtime not found or not running: install Docker (https://docs.docker.com/get-docker/) or Podman (https://podman.io) and ensure the daemon is running; or use --tarball ./image.tar to scan a pre-exported image")
+
 // Scanner scans container images for security vulnerabilities.
 type Scanner struct {
 	client                *api.Client
@@ -42,6 +47,11 @@ type Scanner struct {
 	fetchRetryInterval    time.Duration
 	sbomVEXOpts           *scan.SBOMVEXOptions
 	pullPolicy            string // "always", "missing", "never"
+	// displayName is the human-facing artifact label recorded in scan
+	// history. ScanImage sets it to the image reference (e.g. nginx:latest)
+	// so history doesn't show the throwaway temp-tarball name; empty on the
+	// direct --tarball path, where the tarball's own filename is meaningful.
+	displayName string
 }
 
 // NewScanner creates a new image scanner with the given configuration.
@@ -92,19 +102,30 @@ func (s *Scanner) ScanImage(ctx context.Context, imageName string) (*model.ScanR
 	}
 	imageName = normalised
 
-	if !isDockerAvailable() {
-		return nil, fmt.Errorf("container runtime not found: install Docker or Podman")
+	if !IsDockerAvailable() {
+		return nil, ErrRuntimeNotFound
 	}
+
+	// Record the image reference (not the throwaway temp-tarball path that
+	// ScanTarball would otherwise derive) as the scan-history label.
+	s.displayName = imageName
 
 	tmpFile, err := os.CreateTemp("", "armis-image-*.tar")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tmpFileName := tmpFile.Name()
+	// Close immediately: we only need a unique path. Keeping our own handle
+	// open while the external `docker save`/`podman save` process writes to
+	// the same path is unnecessary and, on Windows, risks a sharing
+	// violation or a save that appears to succeed but writes nothing.
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpFileName)
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
+	}
 
 	// Ensure cleanup always runs, even on context cancellation
 	defer func() {
-		_ = tmpFile.Close()
 		_ = os.Remove(tmpFileName)
 	}()
 
@@ -123,6 +144,13 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 		return nil, fmt.Errorf("invalid tarball path: %w", err)
 	}
 	tarballPath = sanitizedPath
+
+	// Reject malformed tarballs locally — saves an upload of garbage to S3 and
+	// gives the user a clear "not a tar archive" error instead of a vague
+	// extraction failure later in the scan pipeline.
+	if err := scan.ValidateTarballFormat(tarballPath); err != nil {
+		return nil, fmt.Errorf("invalid tarball: %w", err)
+	}
 
 	info, err := os.Stat(tarballPath)
 	if err != nil {
@@ -153,6 +181,7 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 	}
 	if s.sbomVEXOpts != nil {
 		ingestOpts.GenerateSBOM = s.sbomVEXOpts.GenerateSBOM
+		ingestOpts.SBOMFormat = s.sbomVEXOpts.SBOMFormat
 		ingestOpts.GenerateVEX = s.sbomVEXOpts.GenerateVEX
 	}
 
@@ -160,6 +189,13 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 	if err != nil {
 		return nil, fmt.Errorf("failed to upload image: %w", err)
 	}
+	// Prefer the image reference set by ScanImage; fall back to the tarball
+	// filename for the direct `scan image --tarball` path.
+	artifactLabel := s.displayName
+	if artifactLabel == "" {
+		artifactLabel = filepath.Base(tarballPath)
+	}
+	scan.RecordScanStarted(s.client.BaseURL(), s.tenantID, scanID, "image", artifactLabel)
 
 	uploadSpinner.Stop()
 	styles := output.GetStyles()
@@ -242,6 +278,12 @@ func (s *Scanner) exportImage(ctx context.Context, imageName, outputPath string)
 		return err
 	}
 
+	debug := s.client.IsDebug()
+	if debug {
+		fmt.Fprintf(os.Stderr, "\n=== DEBUG: exportImage runtime=%s image=%q pull_policy=%q output=%q ===\n",
+			dockerCmd, imageName, s.pullPolicy, outputPath)
+	}
+
 	styles := output.GetStyles()
 
 	// Determine pull behavior based on policy
@@ -249,6 +291,9 @@ func (s *Scanner) exportImage(ctx context.Context, imageName, outputPath string)
 	shouldPull, err := determinePullBehavior(s.pullPolicy, localExists)
 	if err != nil {
 		return fmt.Errorf("image %q: %w", imageName, err)
+	}
+	if debug {
+		fmt.Fprintf(os.Stderr, "=== DEBUG: local_exists=%t should_pull=%t ===\n", localExists, shouldPull)
 	}
 
 	if shouldPull {
@@ -270,6 +315,10 @@ func (s *Scanner) exportImage(ctx context.Context, imageName, outputPath string)
 			styles.Bold.Render(imageName))
 	}
 
+	var saveStart time.Time
+	if debug {
+		saveStart = time.Now()
+	}
 	// armis:ignore cwe:94 reason:dockerCmd from getDockerCommand (hardcoded docker/podman); imageName validated by validateImageName()
 	// armis:ignore cwe:78 reason:dockerCmd validated by validateDockerCommand allowlist; imageName validated by validateImageName; outputPath is temp file
 	saveCmd := exec.CommandContext(ctx, dockerCmd, "save", "-o", outputPath, imageName) //nolint:gosec // G204: dockerCmd is validated, imageName is validated, outputPath is controlled
@@ -278,18 +327,51 @@ func (s *Scanner) exportImage(ctx context.Context, imageName, outputPath string)
 	if err := saveCmd.Run(); err != nil {
 		return fmt.Errorf("failed to save image: %w", err)
 	}
+	if debug {
+		fmt.Fprintf(os.Stderr, "=== DEBUG: %s save exited 0 after %s ===\n", dockerCmd, time.Since(saveStart).Round(time.Millisecond))
+	}
+
+	size, err := validateExportedTarball(outputPath, dockerCmd, imageName)
+	if err != nil {
+		return err
+	}
+	if debug {
+		fmt.Fprintf(os.Stderr, "=== DEBUG: exported tarball %q size=%d bytes ===\n", outputPath, size)
+	}
 
 	return nil
 }
 
-// armis:ignore cwe:426 reason:exec.Command uses hardcoded binary names ("docker", "podman"); no untrusted path
-func isDockerAvailable() bool {
-	cmd := exec.Command("docker", "version")
+// validateExportedTarball stats the tarball produced by the save command and
+// rejects it if empty. `docker save`/`podman save` can exit 0 while writing
+// nothing (observed on Windows) — this catches that case with an actionable
+// message instead of letting the generic downstream tarball-format check
+// fail with no context about which command produced the empty file.
+func validateExportedTarball(outputPath, dockerCmd, imageName string) (int64, error) {
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat exported image: %w", err)
+	}
+	if info.Size() == 0 {
+		return 0, fmt.Errorf(
+			"%s save produced an empty tarball for %q; retry, or verify the %s runtime can access the image, or use --tarball with a pre-exported image",
+			dockerCmd, imageName, dockerCmd,
+		)
+	}
+	return info.Size(), nil
+}
+
+// IsDockerAvailable reports whether a container runtime (Docker or Podman) is
+// reachable on the host. Callers use it to fail fast before auth/network work
+// when an image must be exported via the daemon.
+// armis:ignore cwe:426 cwe:427 reason:exec.Command uses hardcoded binary constants (dockerBinary/podmanBinary); no untrusted path
+func IsDockerAvailable() bool {
+	cmd := exec.Command(dockerBinary, "version")
 	if err := cmd.Run(); err == nil {
 		return true
 	}
 
-	cmd = exec.Command("podman", "version")
+	cmd = exec.Command(podmanBinary, "version")
 	if err := cmd.Run(); err == nil {
 		return true
 	}
@@ -393,7 +475,7 @@ func convertNormalizedFindings(normalizedFindings []model.NormalizedFinding, deb
 			continue
 		}
 
-		if !includeNonExploitable && shouldFilterByExploitability(nf.NormalizedTask.Labels) {
+		if !includeNonExploitable && scan.ShouldFilterByExploitability(nf.NormalizedTask.Labels) {
 			filteredCount++
 			continue
 		}
@@ -505,25 +587,6 @@ func convertNormalizedFindings(normalizedFindings []model.NormalizedFinding, deb
 	}
 
 	return findings, filteredCount
-}
-
-func shouldFilterByExploitability(labels []model.Label) bool {
-	var scannerCodeMatch bool
-	var exploitableFalse bool
-
-	for _, label := range labels {
-		desc := strings.ToLower(strings.TrimSpace(label.Description))
-		value := strings.ToLower(strings.TrimSpace(label.Value))
-
-		if desc == "scanner code" && value == "38295677" {
-			scannerCodeMatch = true
-		}
-		if desc == "exploitable" && (value == "false" || value == "0") {
-			exploitableFalse = true
-		}
-	}
-
-	return scannerCodeMatch && exploitableFalse
 }
 
 func cleanDescription(desc string) string {

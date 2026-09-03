@@ -64,12 +64,16 @@ go test -v ./internal/output/... -run TestHumanFormatter
 ### Scan Flow
 
 1. Scanner creates compressed archive (repo tar.gz with `.armisignore` filtering) or exports image to tarball via docker/podman
-2. API client uploads to `/api/v1/ingest/tar` with progress tracking
-3. Client polls `/api/v1/ingest/status/` with spinner status updates until scan completes
-4. Client fetches paginated results from `/api/v1/ingest/normalized-results` (cursor-based)
-5. `NormalizedFinding` converted to internal `model.Finding` (type classification, secret masking, code location extraction)
-6. Results formatted for output; SBOM/VEX downloaded from presigned S3 URLs if requested
-7. `ExitIfNeeded()` checks findings against `--fail-on` severity levels
+2. For user-supplied tarballs (`scan image --tarball`), client validates extension + magic bytes before upload (`internal/scan/validate.go`)
+3. API client runs the **split-flow ingest** (PPSC-894/895):
+   - `POST /api/v1/ingest/presigned-url` — reserves a `scan_id`, returns a pre-signed S3 POST whose policy carries a `content-length-range` cap up to `MAX_UPLOAD_SIZE_MB`.
+   - Multipart-POST the tarball directly to S3 using the returned `presigned_url` + `fields`. The CLI never sets an Authorization header on the S3 request — the signed `policy` field is the credential.
+   - `POST /api/v1/ingest/scan` — the API head_objects the upload, transitions PENDING_UPLOAD → INITIATED, and dispatches to Prefect or SQS.
+4. Client polls `/api/v1/ingest/status/` with spinner status updates until scan completes
+5. Client fetches paginated results from `/api/v1/ingest/normalized-results` (cursor-based)
+6. `NormalizedFinding` converted to internal `model.Finding` (type classification, secret masking, code location extraction)
+7. Results formatted for output; SBOM/VEX downloaded from presigned S3 URLs if requested
+8. `ExitIfNeeded()` checks findings against `--fail-on` severity levels
 
 ### Key Constants
 
@@ -81,15 +85,28 @@ go test -v ./internal/output/... -run TestHumanFormatter
 
 ### Environment Variables
 
+**Authentication:**
+
 - `ARMIS_CLIENT_ID` - Client ID for JWT authentication (recommended)
 - `ARMIS_CLIENT_SECRET` - Client secret for JWT authentication
 - `ARMIS_API_TOKEN` - API token for Basic authentication (fallback)
 - `ARMIS_TENANT_ID` - Tenant identifier (required only with Basic auth; JWT extracts it from token)
+
+**API Configuration:**
+
 - `ARMIS_API_URL` - Override base URL for Armis API (advanced; defaults based on --dev flag)
 - `ARMIS_REGION` - Override Armis cloud region (equivalent to `--region`; used for region-aware authentication)
+- `ARMIS_LOCAL_S3_ENDPOINT` - Comma-separated list of host:port entries for mock S3 services in local development (e.g., `awsmock-dev:4566,localstack:4566`). **SECURITY:** Only enabled when `ARMIS_API_URL` is localhost or RFC 1918 private IP. Allows HTTP access to configured hosts for SBOM/VEX downloads. Blocked for all remote/cloud endpoints.
+
+**Output Configuration:**
+
 - `ARMIS_FORMAT` - Default output format
 - `ARMIS_PAGE_LIMIT` - Results pagination size
 - `ARMIS_THEME` - Terminal background theme: auto, dark, light (default: auto)
+
+**Other:**
+
+- `ARMIS_NO_UPDATE_CHECK` - Disable automatic version update checking
 
 When both JWT and Basic credentials are configured, JWT takes precedence.
 
@@ -106,9 +123,17 @@ All styles are defined in `internal/output/styles.go` using `lipgloss.AdaptiveCo
 
 Tests use table-driven patterns. Mock HTTP responses with `internal/testutil/httptest.go`. The `test/` directory contains a mock server and sample repository for integration testing.
 
+### PPSC-895 ingest flow — gotchas worth remembering
+
+- **Real S3 requires `Content-Length` on POST.** `internal/api/client.go::buildMultipartEnvelope` precomputes the total length so the HTTP client can set it; do not add a streaming-body variant without preserving this. Real S3 returns 411 otherwise. The `testutil.AssertValidS3Upload` helper asserts the contract on every fake-S3 handler.
+- **Race detector runs only on Linux** (`.github/workflows/ci.yml::matrix`). The orchestrator reads `PresignedUploadResponse` fields after kicking off the multipart writer; today everything is read-only post-hand-off. If anyone caches the response across goroutines or mutates `Fields`, ensure the race build still passes — better yet, add a `-race` job to the macOS/Windows matrix.
+- **Per-leg timing is currently coarse.** `StartIngest` reports total elapsed; the three legs (`/presigned-url`, S3 multipart POST, `/scan`) are not measured separately. If you add upload-time telemetry, instrument each leg so a regression in any one is attributable.
+
 ## Linting
 
 Uses golangci-lint v2 config (`.golangci.yml`) with: errcheck, govet, ineffassign, staticcheck, unused, gosec, goconst, misspell.
+
+If `make lint` reports issues from `../*/` paths (sibling git worktrees), the goconst cache has bled across worktrees sharing this module path. Run `golangci-lint cache clean` then re-run, or use the `make lint-clean` target which does both.
 
 ## Conventions
 

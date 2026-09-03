@@ -2,7 +2,10 @@ package image
 
 import (
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,83 +63,6 @@ func TestCleanDescription(t *testing.T) {
 			result := cleanDescription(tt.input)
 			if result != tt.expected {
 				t.Errorf("cleanDescription() = %q, want %q", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestShouldFilterByExploitability(t *testing.T) {
-	tests := []struct {
-		name     string
-		labels   []model.Label
-		expected bool
-	}{
-		{
-			name: "scanner code match and not exploitable",
-			labels: []model.Label{
-				{Description: "scanner code", Value: "38295677"},
-				{Description: "exploitable", Value: "false"},
-			},
-			expected: true,
-		},
-		{
-			name: "scanner code match and exploitable 0",
-			labels: []model.Label{
-				{Description: "scanner code", Value: "38295677"},
-				{Description: "exploitable", Value: "0"},
-			},
-			expected: true,
-		},
-		{
-			name: "scanner code match but exploitable",
-			labels: []model.Label{
-				{Description: "scanner code", Value: "38295677"},
-				{Description: "exploitable", Value: "true"},
-			},
-			expected: false,
-		},
-		{
-			name: "no scanner code match",
-			labels: []model.Label{
-				{Description: "scanner code", Value: "12345"},
-				{Description: "exploitable", Value: "false"},
-			},
-			expected: false,
-		},
-		{
-			name: "case insensitive",
-			labels: []model.Label{
-				{Description: "Scanner Code", Value: "38295677"},
-				{Description: "Exploitable", Value: "FALSE"},
-			},
-			expected: true,
-		},
-		{
-			name:     "empty labels",
-			labels:   []model.Label{},
-			expected: false,
-		},
-		{
-			name: "only scanner code",
-			labels: []model.Label{
-				{Description: "scanner code", Value: "38295677"},
-			},
-			expected: false,
-		},
-		{
-			name: "only exploitable",
-			labels: []model.Label{
-				{Description: "exploitable", Value: "false"},
-			},
-			expected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := shouldFilterByExploitability(tt.labels)
-			if result != tt.expected {
-				t.Errorf("shouldFilterByExploitability() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -263,8 +189,24 @@ func TestNewScanner(t *testing.T) {
 	}
 }
 
+func TestErrRuntimeNotFound_Message(t *testing.T) {
+	msg := ErrRuntimeNotFound.Error()
+	// Three-tier message: names the problem, points at install docs, and offers
+	// the --tarball escape hatch that bypasses the daemon.
+	for _, want := range []string{
+		"container runtime not found",
+		"docs.docker.com",
+		"podman.io",
+		"--tarball",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("ErrRuntimeNotFound message missing %q, got: %s", want, msg)
+		}
+	}
+}
+
 func TestIsDockerAvailable(t *testing.T) {
-	result := isDockerAvailable()
+	result := IsDockerAvailable()
 
 	if result {
 		t.Log("Docker is available on this system")
@@ -320,7 +262,7 @@ func TestValidateDockerCommand(t *testing.T) {
 }
 
 func TestImageExistsLocally(t *testing.T) {
-	if !isDockerAvailable() {
+	if !IsDockerAvailable() {
 		t.Skip("Docker/Podman not available, skipping imageExistsLocally tests")
 	}
 
@@ -387,4 +329,52 @@ func TestDeterminePullBehavior(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateExportedTarball(t *testing.T) {
+	t.Run("empty tarball is rejected with an actionable error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.tar")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatalf("failed to write empty test file: %v", err)
+		}
+
+		_, err := validateExportedTarball(path, "docker", "testapp:1.0")
+		if err == nil {
+			t.Fatal("expected an error for an empty tarball, got nil")
+		}
+		if !strings.Contains(err.Error(), "empty tarball") {
+			t.Errorf("expected error to mention empty tarball, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "testapp:1.0") {
+			t.Errorf("expected error to name the image, got: %v", err)
+		}
+	})
+
+	t.Run("non-empty tarball returns its size", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nonempty.tar")
+		content := []byte("not a real tar, just needs bytes")
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatalf("failed to write test file: %v", err)
+		}
+
+		size, err := validateExportedTarball(path, "docker", "testapp:1.0")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if size != int64(len(content)) {
+			t.Errorf("expected size %d, got %d", len(content), size)
+		}
+	})
+
+	t.Run("missing file returns a stat error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "does-not-exist.tar")
+
+		_, err := validateExportedTarball(path, "docker", "testapp:1.0")
+		if err == nil {
+			t.Fatal("expected an error for a missing file, got nil")
+		}
+		if !strings.Contains(err.Error(), "failed to stat exported image") {
+			t.Errorf("expected stat error, got: %v", err)
+		}
+	})
 }

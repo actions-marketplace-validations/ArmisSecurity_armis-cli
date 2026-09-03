@@ -3,8 +3,12 @@ package cmd
 import (
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/ArmisSecurity/armis-cli/internal/cli"
+	"github.com/ArmisSecurity/armis-cli/internal/cmd/cmdutil"
 	"github.com/ArmisSecurity/armis-cli/internal/output"
+	"github.com/ArmisSecurity/armis-cli/internal/scan"
 	"github.com/spf13/cobra"
 )
 
@@ -16,18 +20,38 @@ var (
 	groupBy               string
 	includeFiles          []string
 	generateSBOM          bool
+	sbomFormat            string
 	generateVEX           bool
 	sbomOutput            string
 	vexOutput             string
 	summaryTop            bool
 	outputFile            string
+	pollInterval          time.Duration
+)
+
+// Shared constants for the --format value across scan subcommands. `scan
+// status` reuses these to keep goconst happy across cmd/ and to make the
+// human/json spelling change in exactly one place if it ever needs to.
+const (
+	statusFormatHuman = "human"
+	statusFormatJSON  = "json"
 )
 
 // validFormats contains the valid output format strings.
-var validFormats = []string{"human", "json", "sarif", "junit"}
+var validFormats = []string{statusFormatHuman, statusFormatJSON, "sarif", "junit"}
 
 // validGroupBy contains the valid group-by options.
 var validGroupBy = []string{"none", "cwe", "severity", "file"}
+
+// validSBOMFormats contains the valid --sbom-format values. These mirror the
+// backend SbomFormat enum and are sent verbatim in the ingest request.
+var validSBOMFormats = []string{scan.SBOMFormatCycloneDX, scan.SBOMFormatSPDX}
+
+// defaultFailOn returns the default --fail-on severity set. It returns a fresh
+// slice on each call so the two flag registrations (scanCmd and scCheckCmd)
+// never share backing storage — pflag parsing mutates a StringSlice's default
+// in place, which would otherwise leak between the two flag instances.
+func defaultFailOn() []string { return []string{"CRITICAL"} }
 
 var scanCmd = &cobra.Command{
 	Use:   "scan",
@@ -40,7 +64,11 @@ var scanCmd = &cobra.Command{
   armis-cli scan image myapp:latest
 
   # Scan with SBOM generation
-  armis-cli scan repo . --sbom --sbom-output sbom.json`,
+  armis-cli scan repo . --sbom --sbom-output sbom.json
+
+  # Check the status of the last scan (or a specific 24-character scan_id)
+  armis-cli scan status
+  armis-cli scan status 507f1f77bcf86cd799439011`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		// Call root command's PersistentPreRunE to initialize colors and update checking
 		// We reference rootCmd directly since cmd.Parent() would return scanCmd for subcommands
@@ -64,6 +92,17 @@ var scanCmd = &cobra.Command{
 			return fmt.Errorf("invalid --group-by value %q: must be one of %v", groupBy, validGroupBy)
 		}
 
+		// Validate --sbom-format early (and normalize case) so a typo surfaces
+		// as a flag error before any network calls.
+		sbomFormat = strings.ToLower(sbomFormat)
+		validSBOMFormatSet := make(map[string]bool)
+		for _, f := range validSBOMFormats {
+			validSBOMFormatSet[f] = true
+		}
+		if !validSBOMFormatSet[sbomFormat] {
+			return fmt.Errorf("invalid --sbom-format value %q: must be one of %v", sbomFormat, validSBOMFormats)
+		}
+
 		// Validate exit-code: must be between 1 and 255 (0 defeats --fail-on, >255 is invalid POSIX)
 		if exitCode < 1 || exitCode > 255 {
 			return fmt.Errorf("invalid --exit-code value %d: must be between 1 and 255", exitCode)
@@ -85,22 +124,83 @@ var scanCmd = &cobra.Command{
 			return fmt.Errorf("invalid --upload-timeout value %d: must not exceed %d minutes", uploadTimeout, maxUploadTimeout)
 		}
 
+		// Validate --fail-on early so a typo (e.g. HIGHT) surfaces as a flag error
+		// instead of silently defaulting once auth succeeds. ValidateFailOn also
+		// normalizes the slice to uppercase in place, so the GetFailOn calls in the
+		// subcommands' RunE become idempotent re-validation.
+		if err := cmdutil.ValidateFailOn(failOn); err != nil {
+			return err
+		}
+
 		return nil
 	},
 }
 
+// warnOnUnusedSBOMVEXFlags emits a warning when --sbom-output / --vex-output
+// are set without their corresponding generation flag. Called by the
+// subcommands that treat the flags as "output for a generated artifact"
+// (scan repo, scan image). `scan sbom` repurposes both flags and skips it.
+func warnOnUnusedSBOMVEXFlags() {
+	if sbomOutput != "" && !generateSBOM {
+		cli.PrintWarning("--sbom-output is ignored without --sbom flag")
+	}
+	// --sbom-format only takes effect when an SBOM is generated. sbomFormat is
+	// normalized to lowercase in PersistentPreRunE, so compare against the
+	// canonical default.
+	if sbomFormat != scan.SBOMFormatCycloneDX && !generateSBOM {
+		cli.PrintWarning("--sbom-format is ignored without --sbom flag")
+	}
+	if vexOutput != "" && !generateVEX {
+		cli.PrintWarning("--vex-output is ignored without --vex flag")
+	}
+}
+
 func init() {
+	// Scan-output flags. These were previously root persistent flags but only
+	// apply to the scan subtree, so they are scoped here to keep them out of the
+	// --help of non-scan commands (hook, supply-chain, install, agent-detection).
+	// Defaults and env bindings are preserved verbatim from their former root
+	// registrations. `supply-chain check` re-registers the subset it consumes
+	// locally (see supply_chain_check.go), since it is a sibling of scan.
+	scanCmd.PersistentFlags().StringVarP(&format, "format", "f", getEnvOrDefault("ARMIS_FORMAT", "human"), "Output format: human, json, sarif, junit")
+	scanCmd.PersistentFlags().BoolVar(&noProgress, "no-progress", false, "Suppress progress output (for CI/scripts)")
+	scanCmd.PersistentFlags().StringSliceVar(&failOn, "fail-on", defaultFailOn(), "Exit with error on findings at these severity levels: INFO, LOW, MEDIUM, HIGH, CRITICAL")
+	scanCmd.PersistentFlags().IntVar(&exitCode, "exit-code", 1, "Exit code when --fail-on triggers")
+	// armis:ignore cwe:770 cwe:401 reason:--page-limit is bounded to 1-1000 by validatePageLimit (root.go); every consumer (scan_repo.go, scan_image.go) reads it via getPageLimit() which validates before the value reaches any pagination sink. This is the flag declaration, not a sink.
+	scanCmd.PersistentFlags().IntVar(&pageLimit, "page-limit", getEnvOrDefaultInt("ARMIS_PAGE_LIMIT", 500), "Results page size for pagination (range: 1-1000)")
+	// Tab-completion for the relocated enumerated flags now lives with the flags.
+	_ = scanCmd.RegisterFlagCompletionFunc("format", formatCompletions())
+	_ = scanCmd.RegisterFlagCompletionFunc("fail-on", failOnCompletions())
+
 	scanCmd.PersistentFlags().BoolVar(&includeTests, "include-tests", false, "Include test files in the scan (test files are excluded by default)")
 	scanCmd.PersistentFlags().IntVar(&scanTimeout, "scan-timeout", 60, "Maximum time in minutes to wait for scan analysis to complete")
 	scanCmd.PersistentFlags().IntVar(&uploadTimeout, "upload-timeout", 10, "Maximum time in minutes to wait for artifact upload to complete")
-	scanCmd.PersistentFlags().BoolVar(&includeNonExploitable, "include-non-exploitable", false, "Show non-exploitable findings (hidden by default)")
+	scanCmd.PersistentFlags().BoolVar(&includeNonExploitable, "include-non-exploitable", false, "Show low/medium exploitability findings (hidden by default; high and ungraded findings always shown)")
 	scanCmd.PersistentFlags().StringVar(&groupBy, "group-by", "none", "Group findings by: none, cwe, severity, file")
-	scanCmd.PersistentFlags().BoolVar(&generateSBOM, "sbom", false, "Generate Software Bill of Materials (SBOM) in CycloneDX format")
+	_ = scanCmd.RegisterFlagCompletionFunc("group-by", fixedCompletions(validGroupBy, map[string]string{
+		"none":     "No grouping (default)",
+		"cwe":      "Group findings by CWE identifier",
+		"severity": "Group findings by severity level",
+		"file":     "Group findings by file path",
+	}))
+	scanCmd.PersistentFlags().BoolVar(&generateSBOM, "sbom", false, "Generate Software Bill of Materials (SBOM); serialization set by --sbom-format")
+	scanCmd.PersistentFlags().StringVar(&sbomFormat, "sbom-format", scan.SBOMFormatCycloneDX, "SBOM serialization format: cyclonedx, spdx (requires --sbom)")
+	_ = scanCmd.RegisterFlagCompletionFunc("sbom-format", fixedCompletions(validSBOMFormats, map[string]string{
+		scan.SBOMFormatCycloneDX: "CycloneDX JSON (default)",
+		scan.SBOMFormatSPDX:      "SPDX 2.3 JSON",
+	}))
 	scanCmd.PersistentFlags().BoolVar(&generateVEX, "vex", false, "Generate Vulnerability Exploitability eXchange (VEX) document")
 	scanCmd.PersistentFlags().StringVar(&sbomOutput, "sbom-output", "", "Output file path for SBOM (default: .armis/<artifact>-sbom.json)")
 	scanCmd.PersistentFlags().StringVar(&vexOutput, "vex-output", "", "Output file path for VEX (default: .armis/<artifact>-vex.json)")
 	scanCmd.PersistentFlags().BoolVar(&summaryTop, "summary-top", false, "Display summary at the top of output (before findings)")
 	scanCmd.PersistentFlags().StringVarP(&outputFile, "output", "o", "", "Write output to file (auto-detects format from extension: .json, .sarif, .xml)")
+	// poll-interval overrides the Scanner's default status-poll interval (5s in
+	// repo/image/sbom Scanners). Hidden: it exists solely so RunE-level tests can
+	// avoid burning a real poll tick, the same way package-level tests already do
+	// via each Scanner's WithPollInterval builder, without going through cobra
+	// flag parsing (RunE tests call scanXCmd.RunE directly, not cmd.Execute()).
+	scanCmd.PersistentFlags().DurationVar(&pollInterval, "poll-interval", 0, "Override the scan status poll interval (0 = use default)")
+	_ = scanCmd.PersistentFlags().MarkHidden("poll-interval")
 	if rootCmd != nil {
 		rootCmd.AddCommand(scanCmd)
 	}
