@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/ArmisSecurity/armis-cli/internal/api"
+	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/model"
 	"github.com/ArmisSecurity/armis-cli/internal/output"
 	"github.com/ArmisSecurity/armis-cli/internal/scan"
 	"github.com/ArmisSecurity/armis-cli/internal/scan/history"
+	"github.com/ArmisSecurity/armis-cli/internal/util"
 	"github.com/spf13/cobra"
 )
 
@@ -73,6 +75,12 @@ func runScanStatus(cmd *cobra.Command, args []string) error {
 	statusFmt := strings.ToLower(strings.TrimSpace(format))
 	if !isValidStatusFormat(statusFmt) {
 		return fmt.Errorf("invalid --format value %q: must be one of %v", format, statusFormats)
+	}
+
+	// --bom is persistent on `scan`, so it parses here, but a status lookup
+	// downloads nothing.
+	if len(bomTypes) > 0 {
+		cli.PrintWarning("--bom is ignored for `scan status`")
 	}
 
 	authProvider, err := getAuthProvider(cmd.Context())
@@ -211,6 +219,7 @@ const statusLabelWidth = 15
 // each other whether or not color is enabled.
 func renderHumanStatus(w io.Writer, d model.IngestStatusData, historyEntry *history.Entry) {
 	styles := output.GetStyles()
+	d = stripStatusText(d)
 
 	statusVal := strings.ToUpper(d.ScanStatus)
 	statusRendered := styles.Bold.Render(statusVal)
@@ -267,6 +276,23 @@ func renderHumanStatus(w io.Writer, d model.IngestStatusData, historyEntry *hist
 	if historyEntry != nil {
 		_, _ = fmt.Fprintln(w, styles.MutedText.Render(fmt.Sprintf("Resolved scan_id from local history (%s).", historyEntry.Artifact)))
 	}
+}
+
+// stripStatusText returns d with control characters, such as terminal
+// escapes, stripped from every string the server sent, before the human
+// block prints them. The JSON output encodes them instead.
+func stripStatusText(d model.IngestStatusData) model.IngestStatusData {
+	for _, f := range []*string{&d.ArtifactType, &d.ExpirationTime, &d.FileName, &d.ScanID,
+		&d.ScanStatus, &d.ScanType, &d.StartedAt, &d.TenantID, &d.UpdatedAt} {
+		*f = util.StripControl(*f)
+	}
+	for _, f := range []**string{&d.CompletedAt, &d.LastError} {
+		if *f != nil {
+			v := util.StripControl(**f)
+			*f = &v
+		}
+	}
+	return d
 }
 
 // scanStatusHint returns a one-line, user-facing description of the current

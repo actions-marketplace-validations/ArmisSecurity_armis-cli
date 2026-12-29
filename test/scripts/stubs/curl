@@ -1,0 +1,86 @@
+#!/bin/bash
+# Fake curl: answers reachability probes, serves a fake installer, and copies
+# file:// URLs (PAC files).
+#   STUB_CURL_FAIL=1          every request fails to connect
+#   STUB_CURL_HOSTS="h=rc:code:connect:ctype ..."  per-host probe answers
+#   STUB_CURL_ISSUER          issuer shown for -w %{certs}
+#   STUB_CURL_CHAIN           PEM file shown as the chain's certificate for -w %{certs}
+#   STUB_PROXY_AUTH           Proxy-Authenticate schemes on a 407 (default NTLM)
+#   STUB_WPAD="host=file ..." files served for any URL on host (PAC files)
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG="${STUB_LOG:?}"
+url="" out="" fmt="" insecure=0 headers=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift ;;
+        -w) fmt=$2; shift ;;
+        -D) headers=$2; shift ;;
+        -k) insecure=1 ;;
+        --noproxy | --connect-timeout | --max-time | --max-filesize | --cacert) shift ;;
+        http* | file://*) url=$1 ;;
+    esac
+    shift
+done
+printf '%s\n' "$url" >> "$LOG/curl.urls"
+printf '%s proxy=%s\n' "$url" "${HTTPS_PROXY:-}" >> "$LOG/curl.proxy"
+
+case $url in
+    file://*)
+        [ "${STUB_CURL_FAIL:-0}" != 1 ] || exit 7
+        cp "${url#file://}" "$out" || exit 37
+        exit 0 ;;
+esac
+
+host=${url#*://}; host=${host%%/*}
+for rule in ${STUB_WPAD:-}; do
+    case $rule in "$host="*) cp "${rule#*=}" "$out"; exit 0 ;; esac
+done
+case $url in */wpad.dat) exit 6 ;; esac
+
+if [ -n "$fmt" ]; then
+    case $url in
+        */releases/latest)
+            [ "${STUB_CURL_FAIL:-0}" != 1 ] || exit 7
+            printf '%s' "${url%/latest}/tag/v${STUB_LATEST:-1.30.0}"; exit 0 ;;
+    esac
+    host=${url#*://}; host=${host%%/*}
+    rc=0 code=200 connect=000 ctype=text/html
+    [ "${STUB_CURL_FAIL:-0}" != 1 ] || { rc=7; code=000; }
+    for rule in ${STUB_CURL_HOSTS:-}; do
+        case $rule in "$host="*)
+            IFS=: read -r rc code connect ctype <<< "${rule#*=}" ;;
+        esac
+    done
+    if [ "$fmt" = '%{certs}' ]; then
+        [ "$insecure" = 1 ] || exit 60
+        printf 'Subject:CN = %s\nIssuer:C = IL, O = Corp, CN = %s\n' "$host" "${STUB_CURL_ISSUER:-Corp Inspection CA}"
+        [ -z "${STUB_CURL_CHAIN:-}" ] || sed '1s/^/Cert:/' "$STUB_CURL_CHAIN"
+        exit 0
+    fi
+    if [ -n "$headers" ]; then
+        : > "$headers"
+        if [ "$code" = 407 ] || [ "$connect" = 407 ]; then
+            for scheme in ${STUB_PROXY_AUTH:-NTLM}; do printf 'Proxy-Authenticate: %s realm="corp"\r\n' "$scheme" >> "$headers"; done
+        fi
+    fi
+    o=${fmt//%\{http_code\}/$code}
+    o=${o//%\{http_connect\}/$connect}
+    o=${o//%\{content_type\}/$ctype}
+    printf '%s' "$o"
+    exit "$rc"
+fi
+case $url in
+    *python*.tar.gz)
+        [ -n "${STUB_CURL_FILE:-}" ] || exit 22
+        cp "$STUB_CURL_FILE" "$out"; exit 0 ;;
+esac
+cat > "$out" <<INSTALLER
+#!/bin/bash
+if [ "\${STUB_CHECKSUM_FAIL:-0}" = 1 ]; then echo "❌ Checksum verification failed!"; exit 1; fi
+if [ "\${STUB_SIGNATURE_FAIL:-0}" = 1 ]; then echo "❌ Signature verification failed:"; exit 1; fi
+mkdir -p "\$INSTALL_DIR"
+cp "$DIR/armis-cli" "\$INSTALL_DIR/armis-cli"
+cp "$DIR/merge.js" "\$INSTALL_DIR/merge.js"
+chmod 755 "\$INSTALL_DIR/armis-cli"
+if [ "\${STUB_COSIGN_OK:-0}" = 1 ]; then echo "🔐 Verifying signature with cosign..."; else echo "ℹ️  cosign not found, verifying checksums only"; fi
+INSTALLER

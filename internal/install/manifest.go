@@ -16,11 +16,14 @@ type Manifest struct {
 	SchemaVersion int                        `json:"schemaVersion"`
 	InstalledAt   string                     `json:"installedAt"`
 	PluginVersion string                     `json:"pluginVersion"`
+	PinnedVersion string                     `json:"pinnedVersion,omitempty"`
 	PluginDir     string                     `json:"pluginDir"`
 	Editors       map[EditorID]ManifestEntry `json:"editors,omitempty"`
 	Claude        *ManifestClaude            `json:"claude,omitempty"`
 	Codex         *ManifestCodex             `json:"codex,omitempty"`
 	Knowledge     *ManifestKnowledge         `json:"knowledge,omitempty"`
+	// AgentHooks is "off" when native agent hooks are turned off; empty means on.
+	AgentHooks string `json:"agentHooks,omitempty"`
 }
 
 // ManifestEntry records where an editor was registered.
@@ -90,6 +93,8 @@ func ReadManifest(pluginDir string) *Manifest {
 
 // WriteManifest persists the manifest to the plugin directory atomically.
 func WriteManifest(m *Manifest) error {
+	m.applyRequestedPin()
+	m.applyRequestedAgentHooks()
 	path := ManifestPath(m.PluginDir)
 	if path == "" {
 		return fmt.Errorf("invalid plugin directory path")
@@ -169,12 +174,12 @@ func (k *ManifestKnowledge) SetCodex(configFile string) {
 // ConfigFormat returns the JSON format identifier for a given editor.
 func ConfigFormat(id EditorID) string {
 	switch id {
-	case EditorVSCode:
-		return "vscode-servers"
+	case EditorVSCode, EditorVSCodeInsiders:
+		return configFormatVSCode
 	case EditorZed:
-		return "zed-context_servers"
+		return configFormatZed
 	case EditorContinue:
-		return "continue-yaml"
+		return configFormatContinue
 	default:
 		return "mcpServers"
 	}

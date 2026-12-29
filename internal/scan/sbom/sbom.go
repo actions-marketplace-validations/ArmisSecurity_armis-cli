@@ -216,7 +216,10 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 		}
 	}
 	fetchSpinner.Stop()
-	if err != nil {
+	// No result entry at all is decided once the skip reason is known: a
+	// skipped scanner explains it, anything else means the results are gone.
+	noResults := errors.Is(err, api.ErrNoScanResults)
+	if err != nil && !noResults {
 		cli.PrintWarningf("Failed to retrieve findings: %v", err)
 		cli.PrintWarningf("Scan completed successfully. Results are available with scan ID: %s", scanID)
 		return nil, &output.ErrResultsIncomplete{ScanID: scanID}
@@ -230,19 +233,36 @@ func (s *Scanner) Scan(ctx context.Context, path string) (*model.ScanResult, err
 		cli.PrintWarningf("failed to fetch scan result refs: %v", refsErr)
 	}
 
+	var skipReason string
 	if results != nil {
-		if err := s.downloadRawFindings(ctx, results, art); err != nil {
-			// Non-fatal — the normalized findings are already retrieved.
-			cli.PrintWarningf("%v", err)
+		if s.client.IsDebug() && results.Error != nil {
+			fmt.Fprintf(os.Stderr, "=== DEBUG: artifact scan error=%q ===\n", *results.Error)
 		}
-		if s.generateVEX {
-			if err := s.downloadVEX(ctx, results, art); err != nil {
+		if msg, skipped := results.SkipMessage(); skipped {
+			cli.PrintWarningf("Scanner skipped: %s", msg)
+			fmt.Fprintln(os.Stderr)
+			skipReason = msg
+		} else {
+			if err := s.downloadRawFindings(ctx, results, art); err != nil {
+				// Non-fatal — the normalized findings are already retrieved.
 				cli.PrintWarningf("%v", err)
+			}
+			if s.generateVEX {
+				if err := s.downloadVEX(ctx, results, art); err != nil {
+					cli.PrintWarningf("%v", err)
+				}
 			}
 		}
 	}
 
-	return scan.BuildScanResult(scanID, findings, s.client.IsDebug(), s.includeNonExploitable), nil
+	if noResults && skipReason == "" {
+		scan.WarnNoScanResults(scanID)
+		return nil, &output.ErrResultsIncomplete{ScanID: scanID}
+	}
+
+	result := scan.BuildScanResult(scanID, findings, s.client.IsDebug(), s.includeNonExploitable)
+	result.Summary.ScannerSkipReason = skipReason
+	return result, nil
 }
 
 // downloadRawFindings pulls the raw-findings JSON dump the backend wrote for
@@ -284,7 +304,7 @@ func (s *Scanner) downloadRawFindings(ctx context.Context, results *api.Artifact
 		return fmt.Errorf("failed to download raw findings (%s): %w", source, err)
 	}
 	// armis:ignore cwe:22 reason:outputPath sanitized via util.SanitizePath above (rejects ".." segments)
-	if err := os.WriteFile(outputPath, data, 0600); err != nil {
+	if err := os.WriteFile(outputPath, scan.IndentJSON(data), 0600); err != nil {
 		return fmt.Errorf("failed to write raw findings to %s: %w", outputPath, err)
 	}
 
@@ -345,7 +365,7 @@ func (s *Scanner) downloadVEX(ctx context.Context, results *api.ArtifactScanResu
 	if err != nil {
 		return fmt.Errorf("failed to download VEX: %w", err)
 	}
-	if err := os.WriteFile(outputPath, data, 0600); err != nil {
+	if err := os.WriteFile(outputPath, scan.IndentJSON(data), 0600); err != nil {
 		return fmt.Errorf("failed to write VEX to %s: %w", outputPath, err)
 	}
 
@@ -542,6 +562,10 @@ func writeTarFile(tarWriter *tar.Writer, path string, info os.FileInfo, tarName 
 func isRetryableError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// Results may land a moment after the scan reports COMPLETED.
+	if errors.Is(err, api.ErrNoScanResults) {
+		return true
 	}
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) {

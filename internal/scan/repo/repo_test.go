@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1378,6 +1379,9 @@ func TestScan(t *testing.T) {
 					},
 				})
 
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/results"):
+				w.WriteHeader(http.StatusNotFound)
+
 			default:
 				t.Errorf("Unexpected request path: %s", r.URL.Path)
 				w.WriteHeader(http.StatusNotFound)
@@ -1415,6 +1419,76 @@ func TestScan(t *testing.T) {
 		}
 		if result.Findings[0].ID != "finding-1" {
 			t.Errorf("Finding ID = %s, want finding-1", result.Findings[0].ID)
+		}
+	})
+
+	t.Run("surfaces skip warning without SBOM/VEX flags", func(t *testing.T) {
+		// Regression test: the scanner-skip warning must reach the user even
+		// when the scan doesn't request SBOM/VEX generation, since that's the
+		// common case and the whole reason skip_reason exists.
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte("package main\n\nfunc main() {}"), 0600); err != nil {
+			t.Fatalf("failed to create main.go: %v", err)
+		}
+
+		const skipMsg = "Repository too large for AI-based scanning (6203 files exceeds the 5000-file limit)."
+
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/presigned-url"):
+				scheme := testhelpers.SchemeFromRequest(r)
+				testutil.JSONResponse(t, w, http.StatusOK, model.PresignedUploadResponse{
+					ScanID:         testScanID,
+					PresignedURL:   scheme + "://" + r.Host + "/_s3/upload",
+					Fields:         map[string]string{"key": "k", "policy": "p", "x-amz-signature": "s"},
+					MaxUploadBytes: 2 << 30, ExpiresIn: 1800,
+				})
+			case strings.HasPrefix(r.URL.Path, "/_s3/"):
+				testutil.AssertValidS3Upload(t, r)
+				w.WriteHeader(http.StatusNoContent)
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/scan"):
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestUploadResponse{ScanID: testScanID, ScanStatus: "INITIATED"})
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/status"):
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestStatusResponse{
+					Data: []model.IngestStatusData{{ScanID: testScanID, ScanStatus: "completed"}},
+				})
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/normalized-results"):
+				testutil.JSONResponse(t, w, http.StatusOK, model.NormalizedResultsResponse{
+					Data: model.NormalizedResultsData{TenantID: "tenant-456"},
+				})
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/results"):
+				testutil.JSONResponse(t, w, http.StatusOK, map[string]any{
+					"scan_status": "SKIPPED",
+					"results":     map[string]string{},
+					"skip_reason": skipMsg,
+				})
+			default:
+				t.Errorf("Unexpected request path: %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
+		apiClient, err := api.NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 1*time.Minute,
+			api.WithHTTPClient(httpClient), api.WithUploadHTTPClient(uploadClient), api.WithAllowLocalURLs(true))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		// No WithSBOMVEXOptions call — mirrors a plain `scan repo` with no
+		// --generate-sbom/--generate-vex flags.
+		scanner := NewScanner(apiClient, true, "tenant-456", 100, true, 1*time.Minute, false).WithPollInterval(10 * time.Millisecond).
+			WithFetchRetryInterval(10 * time.Millisecond)
+
+		stderrOut := testutil.CaptureStderr(t, func() {
+			if _, err := scanner.Scan(context.Background(), tmpDir); err != nil {
+				t.Fatalf("Scan failed: %v", err)
+			}
+		})
+
+		if !strings.Contains(stderrOut, "Scanner skipped:") || !strings.Contains(stderrOut, skipMsg) {
+			t.Errorf("expected stderr to surface the skip warning, got: %q", stderrOut)
 		}
 	})
 
@@ -1571,6 +1645,77 @@ func TestScan(t *testing.T) {
 		}
 		if incompleteErr.ScanID != testScanID {
 			t.Errorf("ScanID = %s, want scan-123", incompleteErr.ScanID)
+		}
+	})
+
+	// Seen live on dev: when a newer scan of identical content takes over the
+	// results, the API answers 200 with no result entry for this scan. That
+	// must fail the gate closed (exit 2), not report a clean scan.
+	t.Run("a completed scan with no results entry is not reported as clean", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte("package main"), 0600); err != nil {
+			t.Fatalf("failed to create main.go: %v", err)
+		}
+
+		var resultsCalls atomic.Int32
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/presigned-url"):
+				scheme := testhelpers.SchemeFromRequest(r)
+				testutil.JSONResponse(t, w, http.StatusOK, model.PresignedUploadResponse{
+					ScanID:       testScanID,
+					ArtifactType: "repo",
+					TenantID:     "tenant-456",
+					PresignedURL: scheme + "://" + r.Host + "/_s3/upload",
+					Fields: map[string]string{
+						"key": "ingest/tenant-456/" + testScanID + "/test.tar.gz",
+					},
+					MaxUploadBytes: 2 << 30,
+					ExpiresIn:      1800,
+				})
+			case strings.HasPrefix(r.URL.Path, "/_s3/"):
+				testutil.AssertValidS3Upload(t, r)
+				w.WriteHeader(http.StatusNoContent)
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/scan"):
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestUploadResponse{
+					ScanID: testScanID, ScanStatus: "INITIATED",
+				})
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/status"):
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestStatusResponse{
+					Data: []model.IngestStatusData{{ScanID: testScanID, ScanStatus: "completed"}},
+				})
+			case strings.Contains(r.URL.Path, "/api/v1/ingest/normalized-results"):
+				resultsCalls.Add(1)
+				testutil.JSONResponse(t, w, http.StatusOK, model.NormalizedResultsResponse{
+					Data: model.NormalizedResultsData{TenantID: "tenant-456", ScanResults: []model.ScanResultData{}},
+				})
+			}
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, RetryMax: 1, RetryWaitMin: 10 * time.Millisecond, RetryWaitMax: 50 * time.Millisecond})
+		uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
+		apiClient, err := api.NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 1*time.Minute,
+			api.WithHTTPClient(httpClient), api.WithUploadHTTPClient(uploadClient), api.WithAllowLocalURLs(true))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		scanner := NewScanner(apiClient, true, "tenant-456", 100, true, 1*time.Minute, false).
+			WithPollInterval(10 * time.Millisecond).
+			WithFetchRetryInterval(10 * time.Millisecond)
+
+		var result *model.ScanResult
+		stderr := testutil.CaptureStderr(t, func() {
+			result, err = scanner.Scan(context.Background(), tmpDir)
+		})
+		var incompleteErr *output.ErrResultsIncomplete
+		if !errors.As(err, &incompleteErr) {
+			t.Fatalf("expected ErrResultsIncomplete, got: %T: %v (result %+v)", err, err, result)
+		}
+		if got := resultsCalls.Load(); got != 5 {
+			t.Errorf("results were fetched %d times, want 5 (the results may land just after COMPLETED)", got)
+		}
+		if !strings.Contains(stderr, "not reported as clean") || strings.Contains(stderr, "Results are available") {
+			t.Errorf("the warning should say the scan is not clean, and not that results are available:\n%s", stderr)
 		}
 	})
 }
@@ -1944,7 +2089,14 @@ func TestGenerateFindingTitle(t *testing.T) {
 // upload, and a deferred Remove() must run even when the context is
 // cancelled mid-flight.
 func TestScan_TempFileCleanedUpOnCancel(t *testing.T) {
-	t.Parallel()
+	// Point the scanner's temp files at a directory of this test's own: other
+	// tests and packages that scan at the same time create armis-repo-*
+	// files in the shared temp directory, which the glob below would report
+	// as leaks. t.Setenv rules out t.Parallel.
+	privateTmp := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} { // Unix, Windows
+		t.Setenv(name, privateTmp)
+	}
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte("package main"), 0600); err != nil {
 		t.Fatalf("create main.go: %v", err)

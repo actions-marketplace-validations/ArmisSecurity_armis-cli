@@ -1,6 +1,8 @@
 // Package model defines the data structures for security scan findings and results.
 package model
 
+import "encoding/json"
+
 // Severity represents the severity level of a security finding.
 type Severity string
 
@@ -33,12 +35,22 @@ const (
 	FindingTypeMisconfig FindingType = "MISCONFIG"
 )
 
-// SuppressionInfo describes why a finding was suppressed.
+// SuppressionInfo describes why a finding was suppressed: locally, by the
+// root .armisignore or an inline armis:ignore comment, or, on a recorded
+// project run, by the project's Armis scan filters on the server.
 type SuppressionInfo struct {
-	Type   string `json:"type"`             // "severity", "category", "cwe", "rule", "inline"
-	Value  string `json:"value"`            // the directive value that matched
-	Reason string `json:"reason,omitempty"` // user-provided reason
-	Source string `json:"source,omitempty"` // "armisignore" or "inline"
+	// Type is the directive: "severity", "category", "cwe", "rule" or
+	// "inline" locally; "severity_threshold", "severity", "category" or "cwe"
+	// for the scan filters.
+	Type string `json:"type"`
+	// Value is the directive value that matched.
+	Value string `json:"value"`
+	// Reason is the user-provided reason, or "Armis tenant scan filter" /
+	// "Armis project scan filter" for the scan filters.
+	Reason string `json:"reason,omitempty"`
+	// Source is "armisignore" or "inline" locally; any other source, "tenant"
+	// or "project" today, is the scan filters'.
+	Source string `json:"source,omitempty"`
 }
 
 // Finding represents a single security finding from a scan.
@@ -78,6 +90,22 @@ type ScanResult struct {
 	Summary   Summary   `json:"summary"`
 	StartedAt string    `json:"started_at"`
 	EndedAt   string    `json:"ended_at"`
+	// Project is the AppSec project a published scan named, and the run
+	// Armis recorded it as; left out for a scan that isn't published.
+	Project *PublishedProject `json:"project,omitempty"`
+	// BOMFailures lists the --bom types that were offered or requested but
+	// could not be downloaded; a non-empty list makes the scan exit 2. Kept
+	// out of the JSON report.
+	BOMFailures []string `json:"-"`
+	// Truncated is set for a recorded project run whose findings the history
+	// kept only the most severe of (spec 18 task 4's 4.3).
+	Truncated *ResultsTruncation `json:"-"`
+	// Partial is set for a recorded project run that Armis recorded as
+	// partial: a scanner of it failed, so its findings are missing.
+	Partial *ResultsPartial `json:"partial,omitempty"`
+	// BOMWritten lists the BOM types written to a file or stdout. A BOM-only
+	// scan that wrote none exits 2. Kept out of the JSON report.
+	BOMWritten []string `json:"-"`
 }
 
 // Summary provides aggregate statistics about scan findings.
@@ -88,6 +116,65 @@ type Summary struct {
 	ByCategory             map[string]int      `json:"by_category"`
 	FilteredNonExploitable int                 `json:"filtered_non_exploitable"`
 	Suppressed             int                 `json:"suppressed,omitempty"`
+	HiddenBelowMinSeverity int                 `json:"hidden_below_min_severity,omitempty"` // active findings only
+	ScannerSkipReason      string              `json:"scanner_skip_reason,omitempty"`
+}
+
+// SummarizeFindings counts findings into a Summary: active findings into Total
+// and the per-severity/type/category maps, suppressed ones into Suppressed.
+// Fields that don't derive from the findings (FilteredNonExploitable,
+// ScannerSkipReason, HiddenBelowMinSeverity) are left for the caller to set.
+func SummarizeFindings(findings []Finding) Summary {
+	summary := Summary{
+		BySeverity: make(map[Severity]int),
+		ByType:     make(map[FindingType]int),
+		ByCategory: make(map[string]int),
+	}
+	for _, f := range findings {
+		if f.Suppressed {
+			summary.Suppressed++
+			continue
+		}
+		summary.Total++
+		summary.BySeverity[f.Severity]++
+		summary.ByType[f.Type]++
+		if f.FindingCategory != "" {
+			summary.ByCategory[f.FindingCategory]++
+		}
+	}
+	return summary
+}
+
+// ResultsPartial is a partial run: the scanners that failed, when Armis
+// named them.
+type ResultsPartial struct {
+	FailedScanners []string `json:"failed_scanners"`
+}
+
+// ResultsTruncation is what the findings history kept of a run with more
+// findings than it keeps: the Kept most severe of Total. Every finding it
+// dropped is at most as severe as LeastSevereKept.
+type ResultsTruncation struct {
+	Kept            int
+	Total           int
+	LeastSevereKept Severity
+}
+
+// SeverityRank orders severities, the most severe highest: CRITICAL 4, HIGH
+// 3, MEDIUM 2, LOW 1, and INFO (or anything else) 0.
+func SeverityRank(s Severity) int {
+	switch s {
+	case SeverityCritical:
+		return 4
+	case SeverityHigh:
+		return 3
+	case SeverityMedium:
+		return 2
+	case SeverityLow:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // IngestUploadResponse represents the response from uploading a scan artifact
@@ -100,6 +187,10 @@ type IngestUploadResponse struct {
 	TenantID     string `json:"tenant_id"`
 	Filename     string `json:"filename"`
 	Message      string `json:"message"`
+	// ProjectRun says whether a scan that names its project was recorded as a
+	// run of it. Nil when the request named no project, or when the server
+	// predates project runs.
+	ProjectRun *ProjectRun `json:"project_run,omitempty"`
 }
 
 // PresignedUploadRequest is the JSON body for POST /api/v1/ingest/presigned-url.
@@ -140,6 +231,26 @@ type IngestScanStartRequest struct {
 	RepoName  string `json:"repo_name,omitempty"`
 	GitSHA    string `json:"git_sha,omitempty"`
 	OriginSHA string `json:"origin_sha,omitempty"`
+	// ProjectID records the scan as a run of this AppSec project, and Trigger
+	// stamps the run ("cli_ci" or "cli_dev"). Both are omitted
+	// unless the scan is published, so a local scan's request is unchanged.
+	ProjectID string `json:"project_id,omitempty"`
+	Trigger   string `json:"trigger,omitempty"`
+	// Branch is the branch of the uploaded tree, which the run is filed
+	// under. Sent only with ProjectID, and only when it is known.
+	Branch string `json:"branch,omitempty"`
+	// BOM types and format from --bom and --bom-format. The format is sent
+	// as typed, alias included. Omitted without --bom, so the body is the
+	// same as before for scans that request no BOM.
+	BOMTypes  []string `json:"bom_types,omitempty"`
+	BOMFormat string   `json:"bom_format,omitempty"`
+	// ImageRef names the scanned image, such as python:3.12-slim, at the root
+	// of its BOMs. Sent on image scans with --bom only.
+	ImageRef string `json:"image_ref,omitempty"`
+	// IncludeSBOMFiles asks the backend to scan the repository's SBOM files
+	// alongside the code, at most this many. Omitted (0) without
+	// --include-sbom-files, so the body is unchanged for every other scan.
+	IncludeSBOMFiles int `json:"include_sbom_files,omitempty"`
 }
 
 // IngestStatusData represents the status information for a scan ingestion.
@@ -207,7 +318,10 @@ const (
 
 // FindingValidation represents the AI validation result for a finding.
 type FindingValidation struct {
-	IsValid           bool             `json:"is_valid"`
+	// IsValid is whether the verifier held the finding valid: nil when that
+	// is unknown, as for a recorded project run, whose findings history
+	// doesn't keep it.
+	IsValid           *bool            `json:"is_valid,omitempty"`
 	ValidatedSeverity *string          `json:"validated_severity,omitempty"`
 	Confidence        int              `json:"confidence"`
 	Explanation       string           `json:"explanation"`
@@ -223,8 +337,42 @@ type Fix struct {
 	PatchFiles      map[string]string `json:"patch_files,omitempty"`
 	Explanation     string            `json:"explanation"`
 	Recommendations string            `json:"recommendations"`
-	IsValid         bool              `json:"is_valid"`
-	Feedback        string            `json:"feedback"`
+	// IsValid is whether the verifier held the fix valid: nil when that is
+	// unknown, as for a recorded project run, whose findings history doesn't
+	// keep it.
+	IsValid  *bool  `json:"is_valid,omitempty"`
+	Feedback string `json:"feedback"`
+}
+
+// UnmarshalJSON decodes a validation as the API serves it, where a missing or
+// null is_valid is false: only a validation the CLI builds itself has an
+// unknown one.
+func (v *FindingValidation) UnmarshalJSON(data []byte) error {
+	type plain FindingValidation
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.IsValid == nil {
+		decoded.IsValid = new(false)
+	}
+	*v = FindingValidation(decoded)
+	return nil
+}
+
+// UnmarshalJSON decodes a fix as the API serves it, where a missing or null
+// is_valid is false: only a fix the CLI builds itself has an unknown one.
+func (f *Fix) UnmarshalJSON(data []byte) error {
+	type plain Fix
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.IsValid == nil {
+		decoded.IsValid = new(false)
+	}
+	*f = Fix(decoded)
+	return nil
 }
 
 // Label represents a classification label for a finding.

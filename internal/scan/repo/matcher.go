@@ -18,6 +18,31 @@ var categoryToFindingType = map[string]model.FindingType{
 	"license": model.FindingTypeLicense,
 }
 
+// categoryDirectiveOf maps each finding category that .armisignore's
+// category: vocabulary names (validCategories) to its directive value.
+var categoryDirectiveOf = func() map[string]string {
+	of := map[string]string{}
+	for directive, categories := range validCategories {
+		for _, category := range categories {
+			of[category] = directive
+		}
+	}
+	return of
+}()
+
+// categoryMatches reports whether a category: directive's value names the
+// finding's category, as the Armis scan filters' category directive does: a
+// dependency vulnerability is sca with or without a CVE, and a credential a
+// code scanner reported is sast. A finding whose category the vocabulary
+// doesn't name falls back to its type.
+func categoryMatches(finding model.Finding, value string) bool {
+	if directive, ok := categoryDirectiveOf[strings.ToUpper(finding.FindingCategory)]; ok {
+		return directive == value
+	}
+	expected, ok := categoryToFindingType[value]
+	return ok && finding.Type == expected
+}
+
 // MatchResult describes the first directive that matched a finding.
 type MatchResult struct {
 	Matched   bool
@@ -37,8 +62,7 @@ func MatchFinding(finding model.Finding, config *SuppressionConfig) MatchResult 
 	}
 
 	for _, d := range config.Categories {
-		expected, ok := categoryToFindingType[d.Value]
-		if ok && finding.Type == expected {
+		if categoryMatches(finding, d.Value) {
 			return MatchResult{Matched: true, Directive: d}
 		}
 	}
@@ -82,6 +106,10 @@ func ApplySuppression(findings []model.Finding, config *SuppressionConfig) int {
 
 	suppressed := 0
 	for i := range findings {
+		// A finding the server's filters suppressed keeps their reason.
+		if findings[i].Suppressed {
+			continue
+		}
 		result := MatchFinding(findings[i], config)
 		if result.Matched {
 			findings[i].Suppressed = true
@@ -99,25 +127,8 @@ func ApplySuppression(findings []model.Finding, config *SuppressionConfig) int {
 
 // recomputeSummary rebuilds the Summary counting only active (non-suppressed) findings.
 func recomputeSummary(findings []model.Finding, suppressed int, filteredNonExploitable int) model.Summary {
-	summary := model.Summary{
-		BySeverity:             make(map[model.Severity]int),
-		ByType:                 make(map[model.FindingType]int),
-		ByCategory:             make(map[string]int),
-		Suppressed:             suppressed,
-		FilteredNonExploitable: filteredNonExploitable,
-	}
-
-	for _, f := range findings {
-		if f.Suppressed {
-			continue
-		}
-		summary.Total++
-		summary.BySeverity[f.Severity]++
-		summary.ByType[f.Type]++
-		if f.FindingCategory != "" {
-			summary.ByCategory[f.FindingCategory]++
-		}
-	}
-
+	summary := model.SummarizeFindings(findings)
+	summary.Suppressed = suppressed
+	summary.FilteredNonExploitable = filteredNonExploitable
 	return summary
 }

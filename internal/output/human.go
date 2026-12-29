@@ -712,19 +712,25 @@ func pluralize(word string, count int) string {
 // suppressionSummaryText builds a human-readable summary splitting counts by source.
 // Example: "3 suppressed by .armisignore, 2 by inline comments"
 func suppressionSummaryText(findings []model.Finding) string {
-	var armisignore, inline int
+	var server, armisignore, inline int
 	for _, f := range findings {
 		if !f.Suppressed {
 			continue
 		}
-		if f.SuppressionInfo != nil && f.SuppressionInfo.Source == suppressionSourceInline {
+		switch {
+		case isServerSuppression(f.SuppressionInfo):
+			server++
+		case f.SuppressionInfo != nil && f.SuppressionInfo.Source == suppressionSourceInline:
 			inline++
-		} else {
+		default:
 			armisignore++
 		}
 	}
 
 	var parts []string
+	if server > 0 {
+		parts = append(parts, fmt.Sprintf("%d suppressed by Armis scan filters", server))
+	}
 	if armisignore > 0 {
 		parts = append(parts, fmt.Sprintf("%d suppressed by .armisignore", armisignore))
 	}
@@ -737,6 +743,88 @@ func suppressionSummaryText(findings []model.Finding) string {
 	return strings.Join(parts, ", ")
 }
 
+// isServerSuppression reports whether a finding was suppressed by the
+// project's Armis scan filters (a recorded project run's), not locally: by
+// any source but the CLI's own, so a source a newer server adds counts as
+// the server's too.
+func isServerSuppression(info *model.SuppressionInfo) bool {
+	return info != nil && info.Source != suppressionSourceArmisignore && info.Source != suppressionSourceInline
+}
+
+// serverSourceName names a scan filter's source in the summary: "tenant",
+// "project", or whatever a newer server sends; "server" for none.
+func serverSourceName(source string) string {
+	if name := util.StripControl(source); name != "" {
+		return name
+	}
+	return "server"
+}
+
+// The directives of a project's Armis scan filters (SuppressionInfo.Type).
+const (
+	serverDirectiveThreshold = "severity_threshold"
+	serverDirectiveSeverity  = "severity"
+	serverDirectiveCategory  = "category"
+	serverDirectiveCWE       = "cwe"
+)
+
+// serverSuppressionPhrases describe a group of findings the scan filters
+// suppressed, by directive, with the filter's source and value.
+var serverSuppressionPhrases = map[string]string{
+	serverDirectiveThreshold: "%d below the %s's %s threshold",
+	serverDirectiveSeverity:  "%d by the %s's severities",
+	serverDirectiveCategory:  "%d by the %s's categories",
+	serverDirectiveCWE:       "%d by the %s's CWEs",
+}
+
+// ServerSuppressionLine groups the findings the project's Armis scan filters
+// suppressed by directive and source, or returns "" when they suppressed
+// none. Example: "Armis scan filters suppressed 14 findings (12 below the
+// project's LOW threshold, 2 by the tenant's CWEs)".
+func ServerSuppressionLine(findings []model.Finding) string {
+	type group struct{ directive, source, value string }
+	counts := map[group]int{}
+	var order []group
+	total := 0
+	for _, f := range findings {
+		if !f.Suppressed || !isServerSuppression(f.SuppressionInfo) {
+			continue
+		}
+		g := group{directive: f.SuppressionInfo.Type, source: serverSourceName(f.SuppressionInfo.Source)}
+		if g.directive == serverDirectiveThreshold {
+			g.value = f.SuppressionInfo.Value
+		}
+		if counts[g] == 0 {
+			order = append(order, g)
+		}
+		counts[g]++
+		total++
+	}
+	if total == 0 {
+		return ""
+	}
+	sort.SliceStable(order, func(i, j int) bool { return counts[order[i]] > counts[order[j]] })
+	parts := make([]string, 0, len(order))
+	for _, g := range order {
+		phrase, known := serverSuppressionPhrases[g.directive]
+		switch {
+		case !known:
+			parts = append(parts, fmt.Sprintf("%d by the %s's filters", counts[g], g.source))
+		case g.directive == serverDirectiveThreshold:
+			parts = append(parts, fmt.Sprintf(phrase, counts[g], g.source, util.StripControl(g.value)))
+		default:
+			parts = append(parts, fmt.Sprintf(phrase, counts[g], g.source))
+		}
+	}
+	return fmt.Sprintf("Armis scan filters suppressed %d %s (%s)", total, pluralize("finding", total), strings.Join(parts, ", "))
+}
+
+// hiddenBelowMinSeverityText describes findings hidden by --min-severity.
+// Example: "3 hidden by --min-severity"
+func hiddenBelowMinSeverityText(hidden int) string {
+	return fmt.Sprintf("%d hidden by --min-severity", hidden)
+}
+
 // renderBriefStatus renders a concise one-line summary of findings count by severity.
 // Example output: "Found 5 issues: 2 critical, 1 high, 2 medium"
 func renderBriefStatus(w io.Writer, result *model.ScanResult) error {
@@ -746,17 +834,33 @@ func renderBriefStatus(w io.Writer, result *model.ScanResult) error {
 	total := result.Summary.Total
 	suppressed := result.Summary.Suppressed
 
+	// Notes on findings that exist but aren't counted in total
+	var notes []string
+	if suppressed > 0 {
+		notes = append(notes, suppressionSummaryText(result.Findings))
+	}
+	if result.Summary.HiddenBelowMinSeverity > 0 {
+		notes = append(notes, hiddenBelowMinSeverityText(result.Summary.HiddenBelowMinSeverity))
+	}
+
 	// Handle edge case: no findings
-	if total == 0 && suppressed == 0 {
+	if total == 0 && len(notes) == 0 {
 		successStyle := s.SuccessText
 		ew.write("%s %s\n", IconSuccess, successStyle.Render("No issues found"))
 		return ew.err
 	}
 
-	if total == 0 && suppressed > 0 {
+	// Hidden findings may still fail the scan via --fail-on, so no success mark
+	if total == 0 && result.Summary.HiddenBelowMinSeverity > 0 {
+		ew.write("%s\n", s.MutedText.Render(
+			fmt.Sprintf("No issues shown (%s)", strings.Join(notes, ", "))))
+		return ew.err
+	}
+
+	if total == 0 {
 		successStyle := s.SuccessText
 		ew.write("%s %s\n", IconSuccess, successStyle.Render(
-			fmt.Sprintf("No active issues (%s)", suppressionSummaryText(result.Findings))))
+			fmt.Sprintf("No active issues (%s)", strings.Join(notes, ", "))))
 		return ew.err
 	}
 
@@ -778,11 +882,11 @@ func renderBriefStatus(w io.Writer, result *model.ScanResult) error {
 		}
 	}
 
-	if suppressed > 0 {
-		// Format: "N issues (M suppressed by .armisignore, K by inline comments)  ·  X critical, Y high"
+	if len(notes) > 0 {
+		// Format: "N issues (M suppressed by .armisignore, K hidden by --min-severity)  ·  X critical, Y high"
 		ew.write("%s  %s  %s\n",
 			s.Bold.Render(fmt.Sprintf("%d %s", total, pluralize("issue", total)))+
-				s.MutedText.Render(fmt.Sprintf(" (%s)", suppressionSummaryText(result.Findings))),
+				s.MutedText.Render(fmt.Sprintf(" (%s)", strings.Join(notes, ", "))),
 			s.MutedText.Render("·"),
 			strings.Join(parts, s.MutedText.Render(", ")))
 	} else {
@@ -826,6 +930,23 @@ func renderSummaryDashboard(w io.Writer, result *model.ScanResult) error {
 	if result.Summary.Suppressed > 0 {
 		suppressed := s.MutedText.Render(fmt.Sprintf("(%s)", suppressionSummaryText(result.Findings)))
 		content.WriteString(suppressed + "\n")
+		if line := ServerSuppressionLine(result.Findings); line != "" {
+			content.WriteString(s.MutedText.Render(line) + "\n")
+		}
+	}
+
+	// --min-severity hidden count if any
+	if result.Summary.HiddenBelowMinSeverity > 0 {
+		hidden := s.MutedText.Render(fmt.Sprintf("(%s)", hiddenBelowMinSeverityText(result.Summary.HiddenBelowMinSeverity)))
+		content.WriteString(hidden + "\n")
+	}
+
+	// Scanner-skip warning if the backend skipped a scanner (e.g. a file-count
+	// limit for AI-based scanning), so it stays visible even after the
+	// transient stderr warning has scrolled out of view.
+	if result.Summary.ScannerSkipReason != "" {
+		skipLine := s.WarningText.Render(fmt.Sprintf("⚠ Scanner skipped: %s", result.Summary.ScannerSkipReason))
+		content.WriteString(skipLine + "\n")
 	}
 
 	// Severity breakdown - minimal inline format with colored dots
@@ -921,13 +1042,18 @@ func renderFinding(w io.Writer, finding model.Finding, opts FormatOptions) {
 		label := "[SUPPRESSED]"
 		if finding.SuppressionInfo != nil && finding.SuppressionInfo.Source == suppressionSourceInline {
 			label = "[SUPPRESSED by armis:ignore]"
+		} else if isServerSuppression(finding.SuppressionInfo) {
+			label = "[SUPPRESSED by Armis scan filters]"
 		}
 		suppLabel := s.MutedText.Render(label)
 		var reason string
-		if finding.SuppressionInfo != nil {
-			reason = fmt.Sprintf("%s:%s", finding.SuppressionInfo.Type, finding.SuppressionInfo.Value)
-			if finding.SuppressionInfo.Reason != "" {
-				reason += " -- " + finding.SuppressionInfo.Reason
+		if info := finding.SuppressionInfo; info != nil {
+			// A recorded run's suppressions are server text, and an
+			// armis:ignore reason comes from the repository: strip their
+			// control characters, as ServerSuppressionLine does.
+			reason = fmt.Sprintf("%s:%s", util.StripControl(info.Type), util.StripControl(info.Value))
+			if r := util.StripControl(info.Reason); r != "" {
+				reason += " -- " + r
 			}
 		}
 		if reason != "" {
@@ -1347,11 +1473,15 @@ func formatFixSection(fix *model.Fix) string {
 	s := GetStyles()
 	var sb strings.Builder
 
-	// Display fix status header
+	// Display fix status header: a fix whose validity is unknown is neither
+	// validated nor merely proposed.
 	sb.WriteString("\n")
-	if fix.IsValid {
+	switch {
+	case fix.IsValid == nil:
+		sb.WriteString(s.MutedText.Render("Fix") + "\n")
+	case *fix.IsValid:
 		sb.WriteString(s.SuccessText.Render(fmt.Sprintf("%s Validated Fix", IconSuccess)) + "\n")
-	} else {
+	default:
 		sb.WriteString(s.MutedText.Render("Proposed Fix") + "\n")
 	}
 

@@ -112,11 +112,11 @@ func hookConfigPath(id HookClientID, defaultFn func() string) string {
 // InstallNativeHook writes the hook config for a client, pointing to the
 // Python adapter in the plugin directory.
 func InstallNativeHook(client HookClient, pluginDir string) error {
-	// armis:ignore cwe:78,cwe:22 reason:pluginDir is resolved from known install location, not user input
+	// armis:ignore cwe:78 cwe:22 reason:pluginDir is resolved from known install location, not user input
 	if !filepath.IsAbs(pluginDir) {
 		return fmt.Errorf("plugin directory must be an absolute path: %s", pluginDir)
 	}
-	// armis:ignore cwe:22 reason:pluginDir validated as absolute above; "hooks" and AdapterPy are compile-time constants
+	// armis:ignore cwe:22 cwe:78 reason:pluginDir validated as absolute above; "hooks" and AdapterPy are compile-time constants; this only writes a config path pointing at the adapter, nothing is executed here
 	adapterPath := filepath.Join(pluginDir, "hooks", client.AdapterPy)
 	if _, err := os.Stat(adapterPath); os.IsNotExist(err) {
 		return fmt.Errorf("hook adapter not found: %s (is the MCP server installed?)", adapterPath)
@@ -275,36 +275,7 @@ func installMergedHook(pluginDir, configPath string, client HookClient) error {
 
 // removeMergedHook removes Armis hook entries from a merged config file.
 func removeMergedHook(configPath string, _ HookClient) error {
-	data, err := readJSONFileAsMapSafe(configPath)
-	if err != nil {
-		return err
-	}
-
-	hooksSection, _ := data["hooks"].(map[string]interface{})
-	if hooksSection == nil {
-		return nil
-	}
-
-	for key, entries := range hooksSection {
-		arr, ok := entries.([]interface{})
-		if !ok {
-			continue
-		}
-		filtered := filterNonArmisEntries(arr)
-		if len(filtered) == 0 {
-			delete(hooksSection, key)
-		} else {
-			hooksSection[key] = filtered
-		}
-	}
-
-	if len(hooksSection) == 0 {
-		delete(data, "hooks")
-	} else {
-		data["hooks"] = hooksSection
-	}
-
-	return writeJSONAtomic(configPath, data)
+	return removeArmisHookEntries(configPath)
 }
 
 // installCursorHook handles Cursor's hook format.
@@ -344,6 +315,12 @@ func installCursorHook(pluginDir, configPath string) error {
 
 // removeCursorHook removes Armis entries from Cursor hook config.
 func removeCursorHook(configPath string) error {
+	return removeArmisHookEntries(configPath)
+}
+
+// removeArmisHookEntries drops Armis entries from the "hooks" section of a
+// JSON hook config. The file is rewritten only when an entry was removed.
+func removeArmisHookEntries(configPath string) error {
 	data, err := readJSONFileAsMapSafe(configPath)
 	if err != nil {
 		return err
@@ -354,29 +331,38 @@ func removeCursorHook(configPath string) error {
 		return nil
 	}
 
+	removed := false
 	for key, entries := range hooksSection {
 		arr, ok := entries.([]interface{})
 		if !ok {
 			continue
 		}
 		filtered := filterNonArmisEntries(arr)
+		if len(filtered) == len(arr) {
+			continue
+		}
+		removed = true
 		if len(filtered) == 0 {
 			delete(hooksSection, key)
 		} else {
 			hooksSection[key] = filtered
 		}
 	}
+	if !removed {
+		return nil
+	}
 
 	if len(hooksSection) == 0 {
 		delete(data, "hooks")
-	} else {
-		data["hooks"] = hooksSection
 	}
-
 	return writeJSONAtomic(configPath, data)
 }
 
 // --- Hook config builders ---
+
+// gateHookTimeoutSec is the time limit for the commit gate hooks: without a
+// scan pass for the staged changes, the gate scans them itself.
+const gateHookTimeoutSec = 120
 
 // armis:ignore cwe:78 reason:pluginDir from known install location; quotedCommand uses posixQuote to escape shell metacharacters
 func buildCursorHooks(pluginDir string) map[string]interface{} {
@@ -388,7 +374,7 @@ func buildCursorHooks(pluginDir string) map[string]interface{} {
 			map[string]interface{}{
 				jsonKeyCommand: cmd,
 				jsonKeyMatcher: `git\s+(commit|push)|gh\s+pr\s+create`,
-				jsonKeyTimeout: 10,
+				jsonKeyTimeout: gateHookTimeoutSec,
 			},
 		},
 		"preToolUse": []interface{}{
@@ -409,12 +395,12 @@ func buildCodexHooks(pluginDir string) map[string]interface{} {
 	return map[string]interface{}{
 		"PreToolUse": []interface{}{
 			map[string]interface{}{
-				jsonKeyMatcher: "shell",
+				jsonKeyMatcher: "Bash",
 				jsonKeyHooks: []interface{}{
 					map[string]interface{}{
 						jsonKeyType:    jsonTypeCommand,
 						jsonKeyCommand: cmd,
-						jsonKeyTimeout: 10,
+						jsonKeyTimeout: gateHookTimeoutSec,
 					},
 				},
 			},
@@ -443,7 +429,7 @@ func buildCopilotHooks(pluginDir string) map[string]interface{} {
 				jsonKeyType:    jsonTypeCommand,
 				"bash":         cmd,
 				jsonKeyMatcher: "bash|shell|terminal|powershell|create|edit",
-				"timeoutSec":   10,
+				"timeoutSec":   gateHookTimeoutSec,
 			},
 		},
 	}
@@ -460,7 +446,7 @@ func buildClineHooks(pluginDir string) map[string]interface{} {
 				"type":    "command",
 				"command": cmd,
 				"matcher": "execute_command|write_to_file|replace_in_file",
-				"timeout": 10,
+				"timeout": gateHookTimeoutSec,
 			},
 		},
 	}

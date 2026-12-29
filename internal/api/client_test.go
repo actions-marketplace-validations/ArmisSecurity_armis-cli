@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,6 +345,55 @@ func TestClient_StartIngest(t *testing.T) {
 		}
 	})
 
+	t.Run("forwards include_sbom_files to /scan when set", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			IncludeSBOMFiles: 20,
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+
+		state.mu.Lock()
+		body := state.lastScanRequestBody
+		state.mu.Unlock()
+
+		var req model.IngestScanStartRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatalf("failed to unmarshal /scan body: %v", err)
+		}
+		if req.IncludeSBOMFiles != 20 {
+			t.Errorf("include_sbom_files = %d, want 20", req.IncludeSBOMFiles)
+		}
+	})
+
+	t.Run("omits include_sbom_files when unset", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+
+		state.mu.Lock()
+		body := state.lastScanRequestBody
+		state.mu.Unlock()
+
+		if strings.Contains(string(body), "include_sbom_files") {
+			t.Errorf("expected include_sbom_files to be omitted, got body: %s", body)
+		}
+	})
+
 	t.Run("forwards git hints to /scan when set", func(t *testing.T) {
 		t.Parallel()
 		srv, state := newIngestFlowServer(t)
@@ -397,6 +449,236 @@ func TestClient_StartIngest(t *testing.T) {
 			if strings.Contains(string(body), key) {
 				t.Errorf("expected %s to be omitted, got body: %s", key, body)
 			}
+		}
+	})
+
+	// scanBody decodes the /scan request body into a generic map, so the
+	// tests see the keys on the wire rather than the Go struct.
+	scanBody := func(t *testing.T, state *ingestFlowState) map[string]any {
+		t.Helper()
+		state.mu.Lock()
+		body := state.lastScanRequestBody
+		state.mu.Unlock()
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("failed to unmarshal /scan body %s: %v", body, err)
+		}
+		return got
+	}
+
+	t.Run("forwards bom_types and bom_format to /scan", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			BOMTypes: []string{"aibom", "cbom"}, BOMFormat: "cyclonedx-1.6",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		got := scanBody(t, state)
+		if types, _ := got["bom_types"].([]any); len(types) != 2 || types[0] != "aibom" || types[1] != "cbom" {
+			t.Errorf("bom_types = %v, want [aibom cbom]", got["bom_types"])
+		}
+		if got["bom_format"] != "cyclonedx-1.6" {
+			t.Errorf("bom_format = %v, want cyclonedx-1.6", got["bom_format"])
+		}
+	})
+
+	t.Run("sends a bom_format alias as typed", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			BOMTypes: []string{"sbom"}, BOMFormat: "spdx",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		if got := scanBody(t, state); got["bom_format"] != "spdx" {
+			t.Errorf("bom_format = %v, want spdx as typed", got["bom_format"])
+		}
+	})
+
+	t.Run("forwards image_ref to /scan", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "image", Filename: "armis-image-1.tar",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			BOMTypes: []string{"cbom"}, BOMFormat: "cyclonedx-1.7", ImageRef: "python:3.12-slim",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		if got := scanBody(t, state); got["image_ref"] != "python:3.12-slim" {
+			t.Errorf("image_ref = %v, want python:3.12-slim", got["image_ref"])
+		}
+	})
+
+	t.Run("omits bom fields without --bom", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			GenerateSBOM: true,
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		got := scanBody(t, state)
+		for _, key := range []string{"bom_types", "bom_format", "image_ref"} {
+			if _, ok := got[key]; ok {
+				t.Errorf("expected %s to be omitted, got body: %v", key, got)
+			}
+		}
+	})
+
+	t.Run("forwards project_id and trigger to /scan when publishing", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			ProjectID: "p_123", Trigger: "cli_ci",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+
+		state.mu.Lock()
+		body := state.lastScanRequestBody
+		state.mu.Unlock()
+
+		var req model.IngestScanStartRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatalf("failed to unmarshal /scan body: %v", err)
+		}
+		if req.ProjectID != "p_123" {
+			t.Errorf("project_id = %q, want %q", req.ProjectID, "p_123")
+		}
+		if req.Trigger != "cli_ci" {
+			t.Errorf("trigger = %q, want %q", req.Trigger, "cli_ci")
+		}
+	})
+
+	t.Run("omits project_id and trigger for a local scan", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+
+		state.mu.Lock()
+		body := state.lastScanRequestBody
+		state.mu.Unlock()
+
+		// A scan that is not published must send no project fields at all.
+		for _, key := range []string{"project_id", "trigger"} {
+			if strings.Contains(string(body), key) {
+				t.Errorf("expected %s to be omitted, got body: %s", key, body)
+			}
+		}
+	})
+
+	t.Run("forwards the branch of a published scan", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			ProjectID: "p_123", Trigger: "cli_ci", Branch: "feature/login",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		if got := scanBody(t, state); got["branch"] != "feature/login" {
+			t.Errorf("branch = %v, want feature/login", got["branch"])
+		}
+	})
+
+	t.Run("omits the branch of a scan that names no project", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4, Branch: "main",
+		})
+		if err != nil {
+			t.Fatalf("StartIngest failed: %v", err)
+		}
+		if got, ok := scanBody(t, state)["branch"]; ok {
+			t.Errorf("branch = %v, want it omitted without a project", got)
+		}
+	})
+
+	t.Run("returns what /scan says of the project run", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		state.overrideScan = func(w http.ResponseWriter, _ *http.Request) {
+			testutil.JSONResponse(t, w, http.StatusOK, map[string]any{
+				"scan_id": testScanID, "scan_status": "INITIATED", "artifact_type": "repo",
+				"tenant_id": "tenant-456", "filename": "upload", "message": "ok",
+				"project_run": map[string]any{
+					"recorded": true, "project_id": "p_123", "run_id": "s_456", "reason": nil,
+				},
+			})
+		}
+		client := newIngestFlowClient(t, srv.URL)
+
+		started, err := client.StartIngestScan(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			ProjectID: "p_123", Trigger: "cli_ci",
+		})
+		if err != nil {
+			t.Fatalf("StartIngestScan failed: %v", err)
+		}
+		want := &model.ProjectRun{Recorded: true, ProjectID: "p_123", RunID: "s_456"}
+		if started.ScanID != testScanID || !reflect.DeepEqual(started.ProjectRun, want) {
+			t.Errorf("started = %+v (run %+v), want scan %s and run %+v",
+				started, started.ProjectRun, testScanID, want)
+		}
+	})
+
+	t.Run("a server that predates project runs says nothing of the run", func(t *testing.T) {
+		t.Parallel()
+		srv, _ := newIngestFlowServer(t)
+		client := newIngestFlowClient(t, srv.URL)
+
+		started, err := client.StartIngestScan(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+			ProjectID: "p_123", Trigger: "cli_ci",
+		})
+		if err != nil {
+			t.Fatalf("StartIngestScan failed: %v", err)
+		}
+		if started.ProjectRun != nil {
+			t.Errorf("ProjectRun = %+v, want nil", started.ProjectRun)
 		}
 	})
 
@@ -463,6 +745,151 @@ func TestClient_StartIngest(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "Upload not found") {
 			t.Errorf("Expected upload-not-found error, got: %v", err)
+		}
+	})
+
+	t.Run("a 422 refusing the BOM request is read from detail", func(t *testing.T) {
+		rows := []struct {
+			name    string
+			body    string
+			bom     bool
+			want    string
+			wantNot string
+		}{
+			{"detail with code and message", `{"detail":{"code":"export_format_unavailable","message":"The BOM type is not offered in this format"}}`, true,
+				"failed to trigger scan: the server refused the BOM request (--bom aibom,cbom --bom-format spdx): The BOM type is not offered in this format (export_format_unavailable)", "{"},
+			{"control characters in the message", `{"detail":{"code":"x\u001b[2J","message":"bad\u001b]0;t\u0007 format"}}`, true,
+				"the server refused the BOM request (--bom aibom,cbom --bom-format spdx): bad]0;t format (x[2J)", "\x1b"},
+			{"detail without a code", `{"detail":{"message":"The BOM type is not offered in this format"}}`, true,
+				"the server refused the BOM request (--bom aibom,cbom --bom-format spdx): The BOM type is not offered in this format", "()"},
+			{"a body that is not JSON", "<html>bad gateway</html>", true,
+				"/scan returned 422 Unprocessable Entity: <html>bad gateway</html>", "refused the BOM request"},
+			{"a detail list from request validation", `{"detail":[{"loc":["body","bom_format"],"msg":"bad"}]}`, true,
+				`/scan returned 422 Unprocessable Entity: {"detail":[`, "refused the BOM request"},
+			{"a request without BOM fields", `{"detail":{"code":"c","message":"m"}}`, false,
+				`/scan returned 422 Unprocessable Entity: {"detail":{"code":"c","message":"m"}}`, "refused the BOM request"},
+		}
+		for _, row := range rows {
+			t.Run(row.name, func(t *testing.T) {
+				t.Parallel()
+				srv, state := newIngestFlowServer(t)
+				state.overrideScan = func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(w, row.body)
+				}
+				client := newIngestFlowClient(t, srv.URL)
+				opts := IngestOptions{
+					TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+					Data: bytes.NewReader([]byte("test")), Size: 4,
+				}
+				if row.bom {
+					opts.BOMTypes, opts.BOMFormat = []string{"aibom", "cbom"}, "spdx"
+				}
+				_, err := client.StartIngest(context.Background(), opts)
+				if err == nil || !strings.Contains(err.Error(), row.want) {
+					t.Fatalf("error = %v, want it to contain %q", err, row.want)
+				}
+				if strings.Contains(err.Error(), row.wantNot) {
+					t.Errorf("error = %q, want no %q", err, row.wantNot)
+				}
+			})
+		}
+	})
+
+	t.Run("BOM-only scans send scan_type bom and read the 422 answers", func(t *testing.T) {
+		const oldServer = `{"detail":[{"type":"enum","loc":["body","scan_type"],"msg":"Input should be 'full' or 'custom'","input":"bom"}]}`
+		rows := []struct {
+			name         string
+			scanType     string
+			status       int
+			body         string
+			wantScanType string
+			wantErr      string // "" for success
+			wantOld      bool   // want ErrBOMScanUnsupported
+		}{
+			{name: "a full scan sends full", wantScanType: "full"},
+			{name: "a BOM-only scan sends bom", scanType: ScanTypeBOM, wantScanType: "bom"},
+			{name: "an old server rejects scan_type bom", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity, body: oldServer,
+				wantScanType: "bom", wantErr: "failed to trigger scan: this Armis server does not support BOM-only scans yet", wantOld: true},
+			{name: "a scan_type error on a full scan keeps the raw text", status: http.StatusUnprocessableEntity, body: oldServer,
+				wantScanType: "full", wantErr: `/scan returned 422 Unprocessable Entity: {"detail":[`},
+			{name: "a validation error on another field keeps the raw text", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body: `{"detail":[{"loc":["body","bom_format"],"msg":"bad"}]}`, wantScanType: "bom", wantErr: `/scan returned 422 Unprocessable Entity: {"detail":[`},
+			{name: "a 400 naming scan_type keeps the raw text", scanType: ScanTypeBOM, status: http.StatusBadRequest, body: oldServer,
+				wantScanType: "bom", wantErr: "/scan returned 400 Bad Request"},
+			{name: "a scan_type error without a message reads as an older server", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body: `{"detail":[{"loc":["body","scan_type"]}]}`, wantScanType: "bom", wantErr: "does not support BOM-only scans yet", wantOld: true},
+			{name: "a scan_type error that names bom keeps the server text", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body:         `{"detail":[{"loc":["body","scan_type"],"msg":"Value error, scan_type 'bom' is not offered for this\u001b[2J artifact\ntype"}]}`,
+				wantScanType: "bom", wantErr: "failed to trigger scan: the server refused the BOM-only scan: Value error, scan_type 'bom' is not offered for this[2J artifact type"},
+			{name: "an enum that allows bom is not an older server", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body:         `{"detail":[{"loc":["body","scan_type"],"msg":"Input should be 'full', 'custom' or 'bom'"}]}`,
+				wantScanType: "bom", wantErr: "the server refused the BOM-only scan: Input should be 'full', 'custom' or 'bom'"},
+			{name: "bom inside another word does not count", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body:         `{"detail":[{"loc":["body","scan_type"],"msg":"Input should be 'full' or 'bombastic'"}]}`,
+				wantScanType: "bom", wantErr: "does not support BOM-only scans yet", wantOld: true},
+			{name: "a refusal names the bom flags", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body: `{"detail":{"code":"sbom_vex_not_allowed","message":"SBOM and VEX are not built by a BOM-only scan"}}`, wantScanType: "bom",
+				wantErr: "the server refused the BOM request (--type aibom,cbom --format spdx): SBOM and VEX are not built by a BOM-only scan (sbom_vex_not_allowed)"},
+			{name: "a refusal without types still names the bom flags", scanType: ScanTypeBOM, status: http.StatusUnprocessableEntity,
+				body: `{"detail":{"code":"bom_types_required","message":"bom_types must not be empty"}}`, wantScanType: "bom",
+				wantErr: "the server refused the BOM request: bom_types must not be empty (bom_types_required)"},
+		}
+		for _, row := range rows {
+			t.Run(row.name, func(t *testing.T) {
+				t.Parallel()
+				srv, state := newIngestFlowServer(t)
+				if row.status != 0 {
+					state.overrideScan = func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(row.status)
+						_, _ = io.WriteString(w, row.body)
+					}
+				}
+				client := newIngestFlowClient(t, srv.URL)
+				opts := IngestOptions{
+					TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+					Data: bytes.NewReader([]byte("test")), Size: 4, ScanType: row.scanType,
+				}
+				if !strings.Contains(row.name, "without types") {
+					opts.BOMTypes, opts.BOMFormat = []string{"aibom", "cbom"}, "spdx"
+				}
+				_, err := client.StartIngest(context.Background(), opts)
+				if got := scanBody(t, state)["scan_type"]; got != row.wantScanType {
+					t.Errorf("scan_type = %v, want %s", got, row.wantScanType)
+				}
+				if row.wantErr == "" {
+					if err != nil {
+						t.Fatalf("StartIngest: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), row.wantErr) {
+					t.Fatalf("error = %v, want it to contain %q", err, row.wantErr)
+				}
+				if errors.Is(err, ErrBOMScanUnsupported) != row.wantOld {
+					t.Errorf("errors.Is(err, ErrBOMScanUnsupported) = %v, want %v", !row.wantOld, row.wantOld)
+				}
+			})
+		}
+	})
+
+	t.Run("the raw /scan error has no control characters", func(t *testing.T) {
+		t.Parallel()
+		srv, state := newIngestFlowServer(t)
+		state.overrideScan = func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, "upload\x1b[2J not\u009b found\x07\r\nretry")
+		}
+		client := newIngestFlowClient(t, srv.URL)
+		_, err := client.StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+		})
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 409 Conflict: upload[2J not found retry") {
+			t.Fatalf("error = %v, want the body without control characters", err)
+		}
+		if strings.ContainsAny(err.Error(), "\x1b\x07\r\n\u009b") {
+			t.Errorf("error = %q holds a control character", err)
 		}
 	})
 
@@ -835,6 +1262,56 @@ func TestClient_FetchAllNormalizedResults(t *testing.T) {
 			t.Errorf("Expected 2 API calls, got %d", callCount)
 		}
 	})
+
+	// The two shapes the API returns for a completed scan with no findings,
+	// both seen live on dev.
+	results := func(entries ...model.ScanResultData) model.NormalizedResultsResponse {
+		return model.NormalizedResultsResponse{Data: model.NormalizedResultsData{ScanResults: entries}}
+	}
+	tests := []struct {
+		name    string
+		pages   []model.NormalizedResultsResponse
+		wantErr bool
+	}{
+		{
+			name:  "a clean scan has an entry with no findings",
+			pages: []model.NormalizedResultsResponse{results(model.ScanResultData{ScanID: "scan-456", Findings: []model.NormalizedFinding{}})},
+		},
+		{
+			name:    "no entry at all means the results are unavailable, not clean",
+			pages:   []model.NormalizedResultsResponse{results()},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				testutil.JSONResponse(t, w, http.StatusOK, tt.pages[0])
+			})
+			httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+			client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			findings, err := client.FetchAllNormalizedResults(context.Background(), "tenant-123", "scan-456", 100)
+			if tt.wantErr {
+				if !errors.Is(err, ErrNoScanResults) {
+					t.Fatalf("err = %v, want ErrNoScanResults", err)
+				}
+				if !strings.Contains(err.Error(), "scan-456") {
+					t.Errorf("the error should name the scan: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FetchAllNormalizedResults failed: %v", err)
+			}
+			if len(findings) != 0 {
+				t.Errorf("got %d findings, want 0", len(findings))
+			}
+		})
+	}
 }
 
 func TestFormatBytes(t *testing.T) {
@@ -896,6 +1373,295 @@ func TestClient_GetScanResult(t *testing.T) {
 			t.Errorf("Expected status '%s', got %s", statusCompletedLower, result.Status)
 		}
 	})
+}
+
+// TestClient_StartIngest_DebugLogsProjectFields: --debug shows whether a scan
+// was sent with a project, which is what a backend integration needs to see.
+// Not parallel: it captures the process-wide stderr.
+func TestClient_StartIngest_DebugLogsProjectFields(t *testing.T) {
+	srv, _ := newIngestFlowServer(t)
+	httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+	uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
+	// The mock only checks that an Authorization header is present, so any
+	// placeholder value works; none is hard-coded.
+	client, err := NewClient(srv.URL, testutil.NewTestAuthProvider(t.Name()), true, time.Minute,
+		WithHTTPClient(httpClient), WithUploadHTTPClient(uploadClient), WithAllowLocalURLs(true))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	ingest := func(projectID, trigger string) string {
+		return testutil.CaptureStderr(t, func() {
+			if _, err := client.StartIngest(context.Background(), IngestOptions{
+				TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+				Data: bytes.NewReader([]byte("test")), Size: 4,
+				ProjectID: projectID, Trigger: trigger,
+			}); err != nil {
+				t.Errorf("StartIngest failed: %v", err)
+			}
+		})
+	}
+
+	if out := ingest("p_123", "cli_ci"); !strings.Contains(out, "[DEBUG] /ingest/scan scan_id="+testScanID+" project_id=p_123 trigger=cli_ci") {
+		t.Errorf("debug output should name the project fields, got:\n%s", out)
+	}
+	if out := ingest("", ""); strings.Contains(out, "project_id=") {
+		t.Errorf("an unpublished scan should log no project fields, got:\n%s", out)
+	}
+}
+
+// newFastRetryIngestClient is newIngestFlowClient with retries that wait
+// milliseconds, not seconds.
+func newFastRetryIngestClient(t *testing.T, baseURL string) *Client {
+	t.Helper()
+	httpClient := httpclient.NewClient(httpclient.Config{
+		Timeout: 5 * time.Second, RetryWaitMin: 5 * time.Millisecond, RetryWaitMax: 20 * time.Millisecond,
+	})
+	uploadClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second, DisableRetry: true})
+	c, err := NewClient(baseURL, testutil.NewTestAuthProvider("token123"), false, time.Minute,
+		WithHTTPClient(httpClient), WithUploadHTTPClient(uploadClient), WithAllowLocalURLs(true))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	return c
+}
+
+// scanAnswers serves /ingest/scan the answers given, one a call, and the last
+// one for every call after them.
+func scanAnswers(answers ...http.HandlerFunc) func(http.ResponseWriter, *http.Request) {
+	var mu sync.Mutex
+	calls := 0
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		answer := answers[min(calls, len(answers)-1)]
+		calls++
+		mu.Unlock()
+		answer(w, r)
+	}
+}
+
+func jsonAnswer(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// dropConnection answers nothing: the connection closes under the request,
+// as when an answer is lost on the way.
+func dropConnection(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}
+}
+
+const alreadyInitiated = `{"detail":"Scan ` + testScanID + ` is already in status INITIATED; /ingest/scan can only be called on a PENDING_UPLOAD scan."}`
+
+func TestClient_StartIngest_RetryAfterTheScanStarted(t *testing.T) {
+	t.Parallel()
+	ingest := func(t *testing.T, answer func(http.ResponseWriter, *http.Request)) (int, error) {
+		t.Helper()
+		srv, state := newIngestFlowServer(t)
+		state.overrideScan = answer
+		_, err := newFastRetryIngestClient(t, srv.URL).StartIngest(context.Background(), IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+		})
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.scanCalls, err
+	}
+
+	t.Run("a 5xx after the scan started is the error, not the retry's 409", func(t *testing.T) {
+		t.Parallel()
+		calls, err := ingest(t, scanAnswers(
+			jsonAnswer(http.StatusInternalServerError, `{"detail":"Failed to dispatch the scan"}`),
+			jsonAnswer(http.StatusConflict, alreadyInitiated),
+		))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if calls != 2 {
+			t.Errorf("/scan calls = %d, want 2 (the 500, then the refused retry)", calls)
+		}
+		// The server's body comes last, where the error output reads its detail.
+		want := `failed to trigger scan: /scan returned 500 Internal Server Error after starting the scan ` +
+			`(a retry found it already started): {"detail":"Failed to dispatch the scan"}`
+		if !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("error = %q, want it to end with %q", err, want)
+		}
+		if strings.Contains(err.Error(), "409") {
+			t.Errorf("the retry's 409 should not be the error: %v", err)
+		}
+	})
+
+	t.Run("an answer lost after the scan started says it may still run", func(t *testing.T) {
+		t.Parallel()
+		calls, err := ingest(t, scanAnswers(dropConnection(t), jsonAnswer(http.StatusConflict, alreadyInitiated)))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if calls != 2 {
+			t.Errorf("/scan calls = %d, want 2", calls)
+		}
+		if !strings.Contains(err.Error(), "failed to call /scan: ") ||
+			!strings.HasSuffix(err.Error(), "; a retry found the scan already started, so it may still run") {
+			t.Errorf("error = %v", err)
+		}
+	})
+
+	t.Run("a race lost to the earlier attempt reads the same", func(t *testing.T) {
+		t.Parallel()
+		_, err := ingest(t, scanAnswers(
+			jsonAnswer(http.StatusBadGateway, `{"detail":"upstream"}`),
+			jsonAnswer(http.StatusConflict, `{"detail":"Scan status changed concurrently; please re-check status."}`),
+		))
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 502 Bad Gateway after starting the scan") {
+			t.Errorf("error = %v", err)
+		}
+	})
+
+	t.Run("a 5xx before the scan started is retried as before", func(t *testing.T) {
+		t.Parallel()
+		ok, _ := json.Marshal(model.IngestUploadResponse{ScanID: testScanID, ScanStatus: "INITIATED"})
+		calls, err := ingest(t, scanAnswers(
+			jsonAnswer(http.StatusInternalServerError, `{"detail":"Failed to verify upload in S3."}`),
+			jsonAnswer(http.StatusOK, string(ok)),
+		))
+		if err != nil {
+			t.Fatalf("a retry the server took should succeed: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("/scan calls = %d, want 2", calls)
+		}
+	})
+
+	t.Run("a 409 for a missing upload stays the error after a 5xx", func(t *testing.T) {
+		t.Parallel()
+		_, err := ingest(t, scanAnswers(
+			jsonAnswer(http.StatusInternalServerError, `{"detail":"Failed to verify upload in S3."}`),
+			jsonAnswer(http.StatusConflict, `{"detail":"Upload not found in S3. Please complete the upload using the presigned URL and retry /ingest/scan."}`),
+		))
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 409 Conflict") ||
+			!strings.Contains(err.Error(), "Upload not found in S3") {
+			t.Errorf("error = %v", err)
+		}
+	})
+
+	t.Run("a first answer of already started is its own 409", func(t *testing.T) {
+		t.Parallel()
+		calls, err := ingest(t, jsonAnswer(http.StatusConflict, alreadyInitiated))
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 409 Conflict: "+alreadyInitiated) {
+			t.Errorf("error = %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("/scan calls = %d, want 1: a 409 is not retried", calls)
+		}
+	})
+}
+
+func TestClient_StartIngest_ProjectScanRefusal(t *testing.T) {
+	t.Parallel()
+	const refusal = `{"detail":{"code":"invalid_project_scan","message":"branch must be a name git check-ref-format --branch accepts"}}`
+	ingest := func(t *testing.T, projectID, body string) error {
+		t.Helper()
+		srv, state := newIngestFlowServer(t)
+		state.overrideScan = jsonAnswer(http.StatusUnprocessableEntity, body)
+		opts := IngestOptions{
+			TenantID: "tenant-456", ArtifactType: "repo", Filename: "test.tar.gz",
+			Data: bytes.NewReader([]byte("test")), Size: 4,
+		}
+		if projectID != "" {
+			opts.ProjectID, opts.Trigger, opts.Branch = projectID, "cli_ci", "feature/x"
+		}
+		_, err := newIngestFlowClient(t, srv.URL).StartIngest(context.Background(), opts)
+		return err
+	}
+
+	t.Run("is read from detail for a published scan", func(t *testing.T) {
+		t.Parallel()
+		err := ingest(t, "p_6512a0000000000000000a01", refusal)
+		want := "failed to trigger scan: the server refused to record the scan as a run of its project: " +
+			"branch must be a name git check-ref-format --branch accepts (invalid_project_scan)"
+		if err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("error = %v, want it to end with %q", err, want)
+		}
+	})
+
+	t.Run("strips control characters from the server's message", func(t *testing.T) {
+		t.Parallel()
+		err := ingest(t, "p_6512a0000000000000000a01",
+			`{"detail":{"code":"invalid_project_scan","message":"bad\u001b[31m branch"}}`)
+		if err == nil || strings.Contains(err.Error(), "\x1b") || !strings.Contains(err.Error(), "bad[31m branch") {
+			t.Errorf("error = %q", err)
+		}
+	})
+
+	t.Run("another 422 keeps the raw answer", func(t *testing.T) {
+		t.Parallel()
+		body := `{"detail":{"code":"something_else","message":"no"}}`
+		err := ingest(t, "p_6512a0000000000000000a01", body)
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 422 Unprocessable Entity: "+body) {
+			t.Errorf("error = %v", err)
+		}
+	})
+
+	t.Run("a scan that names no project keeps the raw answer", func(t *testing.T) {
+		t.Parallel()
+		err := ingest(t, "", refusal)
+		if err == nil || !strings.Contains(err.Error(), "/scan returned 422 Unprocessable Entity") {
+			t.Errorf("error = %v", err)
+		}
+	})
+}
+
+func TestClient_DebugModeRedactsPresignedURLs(t *testing.T) {
+	// The results API hands back presigned S3 URLs carrying a signature and a
+	// session token (seen on dev); --debug output can land in a CI log, so the
+	// dump must not let a reader fetch the results.
+	const signature, token = "EXAMPLEsignature%3D", "EXAMPLEsessiontoken%2F%2F" // #nosec G101 -- synthetic test fixture, not a credential
+	server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		testutil.JSONResponse(t, w, http.StatusOK, ArtifactScanResultsResponse{
+			ScanStatus: "COMPLETED",
+			Results: map[string]string{
+				"all_results": "https://bucket.s3.amazonaws.com/ingest/t/s/results/x.json?AWSAccessKeyId=EXAMPLEACCESSKEYID&Signature=" + signature + "&x-amz-security-token=" + token + "&Expires=1794561080",
+			},
+		})
+	})
+	httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+	client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), true, 0, WithHTTPClient(httpClient))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	var results *ArtifactScanResultsResponse
+	stderr := testutil.CaptureStderr(t, func() {
+		results, err = client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+	})
+	if err != nil {
+		t.Fatalf("FetchArtifactScanResults failed: %v", err)
+	}
+	if !strings.Contains(stderr, "Artifact Scan Results API Response") {
+		t.Fatalf("expected a debug dump, got:\n%s", stderr)
+	}
+	for _, leaked := range []string{signature, token, "EXAMPLEACCESSKEYID"} {
+		if strings.Contains(stderr, leaked) {
+			t.Errorf("debug output leaks %q:\n%s", leaked, stderr)
+		}
+	}
+	if !strings.Contains(stderr, "Signature=REDACTED") {
+		t.Errorf("debug output should show the redacted parameter:\n%s", stderr)
+	}
+	// Only the dump is redacted: the URL the CLI downloads from is intact.
+	if !strings.Contains(results.Results["all_results"], signature) {
+		t.Error("the parsed URL must keep its signature")
+	}
 }
 
 func TestClient_DebugMode(t *testing.T) {
@@ -977,6 +1743,121 @@ func TestClient_FetchArtifactScanResults(t *testing.T) {
 		}
 		if result.Results["vex_results"] != "https://s3.example.com/vex.json" {
 			t.Errorf("Expected VEX URL, got %s", result.Results["vex_results"])
+		}
+	})
+
+	t.Run("parses error and skip_reason fields", func(t *testing.T) {
+		const wantError = "appsec-v2: Post-prune file count (6203) exceeds threshold (5000)"
+		const wantSkipReason = "Repository too large for AI-based scanning (6203 files exceeds the 5000-file limit)."
+
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			testutil.JSONResponse(t, w, http.StatusOK, map[string]any{
+				"scan_status": "SKIPPED",
+				"results":     map[string]string{},
+				"error":       wantError,
+				"skip_reason": wantSkipReason,
+			})
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		result, err := client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+		if err != nil {
+			t.Fatalf("FetchArtifactScanResults failed: %v", err)
+		}
+		if result == nil {
+			t.Fatal("Expected result, got nil")
+		}
+		if result.Error == nil || *result.Error != wantError {
+			t.Errorf("Error = %v, want %q", result.Error, wantError)
+		}
+		if result.SkipReason == nil || *result.SkipReason != wantSkipReason {
+			t.Errorf("SkipReason = %v, want %q", result.SkipReason, wantSkipReason)
+		}
+	})
+
+	t.Run("error and skip_reason are nil when absent", func(t *testing.T) {
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			response := ArtifactScanResultsResponse{ScanStatus: testStatusCompleted}
+			testutil.JSONResponse(t, w, http.StatusOK, response)
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		result, err := client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+		if err != nil {
+			t.Fatalf("FetchArtifactScanResults failed: %v", err)
+		}
+		if result.Error != nil {
+			t.Errorf("Error = %v, want nil", *result.Error)
+		}
+		if result.SkipReason != nil {
+			t.Errorf("SkipReason = %v, want nil", *result.SkipReason)
+		}
+	})
+
+	t.Run("decodes bom_summary beside results", func(t *testing.T) {
+		// The shape GET /api/v1/ingest/results returns, cut to the fields
+		// that matter here.
+		const body = `{"scan_status":"COMPLETED","results":{"aibom_cdx16_results":"https://bucket.s3.amazonaws.com/a"},` +
+			`"bom_summary":{"schema_version":1,"spec_version":"1.7","validation":"passed","types":{` +
+			`"aibom":{"status":"generated","components":4,"formats":["cyclonedx-1.7","cyclonedx-1.6"],"validation":"passed"},` +
+			`"cbom":{"status":"too_large","validation":"passed"}},"repairs":0,"drops":0,"failed_tools":[],"tools":[]},` +
+			`"skip_reason":null}`
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		result, err := client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+		if err != nil {
+			t.Fatalf("FetchArtifactScanResults failed: %v", err)
+		}
+		aibom, ok := result.BOMSummary.TypeStatus("aibom")
+		if !ok || aibom.Status != BOMStatusGenerated || len(aibom.Formats) != 2 || aibom.Formats[1] != "cyclonedx-1.6" {
+			t.Errorf("aibom = %+v (listed %v), want generated with two formats", aibom, ok)
+		}
+		cbom, ok := result.BOMSummary.TypeStatus("cbom")
+		if !ok || cbom.Status != BOMStatusTooLarge || cbom.Formats != nil {
+			t.Errorf("cbom = %+v (listed %v), want too_large without formats", cbom, ok)
+		}
+		if _, ok := result.BOMSummary.TypeStatus("sbom"); ok {
+			t.Error("sbom should not be listed")
+		}
+	})
+
+	t.Run("bom_summary is nil when absent", func(t *testing.T) {
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			testutil.JSONResponse(t, w, http.StatusOK, map[string]any{"scan_status": testStatusCompleted, "results": map[string]string{}})
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		result, err := client.FetchArtifactScanResults(context.Background(), "tenant-123", "scan-456")
+		if err != nil {
+			t.Fatalf("FetchArtifactScanResults failed: %v", err)
+		}
+		if result.BOMSummary != nil {
+			t.Errorf("BOMSummary = %+v, want nil", result.BOMSummary)
+		}
+		if _, ok := result.BOMSummary.TypeStatus("aibom"); ok {
+			t.Error("a nil summary lists no type")
 		}
 	})
 
@@ -1071,6 +1952,48 @@ func TestClient_DownloadFromPresignedURL(t *testing.T) {
 
 		if err == nil {
 			t.Error("Expected error for forbidden response")
+		}
+	})
+
+	t.Run("rejects a declared size over the cap before reading", func(t *testing.T) {
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", strconv.FormatInt(MaxDownloadSize+1, 10))
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient("https://api.example.com", testutil.NewTestAuthProvider("token123"), false, 0,
+			WithHTTPClient(httpClient), WithAllowLocalURLs(true))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.DownloadFromPresignedURL(context.Background(), server.URL)
+		if err == nil || !strings.Contains(err.Error(), "download exceeds maximum allowed size") {
+			t.Fatalf("error = %v, want the size cap error", err)
+		}
+	})
+
+	t.Run("non-200 returns DownloadStatusError", func(t *testing.T) {
+		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		})
+
+		httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+		client, err := NewClient("https://api.example.com", testutil.NewTestAuthProvider("token123"), false, 0,
+			WithHTTPClient(httpClient), WithAllowLocalURLs(true))
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.DownloadFromPresignedURL(context.Background(), server.URL)
+		var statusErr *DownloadStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("error = %v, want a DownloadStatusError with 403", err)
+		}
+		if err.Error() != "download failed with status 403" {
+			t.Errorf("message = %q, want the existing wording", err.Error())
 		}
 	})
 
@@ -1367,6 +2290,37 @@ func TestClient_WaitForIngest(t *testing.T) {
 		}
 	})
 
+	// A stopped scan never completes: the wait ends at once instead of polling
+	// until the scan timeout.
+	t.Run("ends the wait on STOPPED", func(t *testing.T) {
+		reason := "Cancelled by an administrator\x1b[2J"
+		for _, lastError := range []*string{nil, &reason} {
+			server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestStatusResponse{Data: []model.IngestStatusData{
+					{ScanID: "scan-123", ScanStatus: "STOPPED", TenantID: "tenant-456", LastError: lastError},
+				}})
+			})
+			httpClient := httpclient.NewClient(httpclient.Config{Timeout: 5 * time.Second})
+			// armis:ignore cwe:798 reason:test fixture literal for the local test server, not a real credential; the same placeholder token as every test in this file
+			client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient))
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			started := time.Now()
+			_, err = client.WaitForIngest(context.Background(), "tenant-456", "scan-123", 10*time.Millisecond, 3*time.Second, nil)
+			if err == nil || !strings.Contains(err.Error(), "scan was stopped before it completed") {
+				t.Fatalf("err = %v, want the scan stopped", err)
+			}
+			if time.Since(started) > 2*time.Second {
+				t.Errorf("the wait took %v: a STOPPED scan must end it at once", time.Since(started))
+			}
+			if lastError != nil && (!strings.Contains(err.Error(), "Cancelled by an administrator") || strings.Contains(err.Error(), "\x1b")) {
+				t.Errorf("err = %q, want the server's reason, without control characters", err)
+			}
+		}
+	})
+
 	t.Run("timeout after deadline", func(t *testing.T) {
 		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			response := model.IngestStatusResponse{
@@ -1472,6 +2426,53 @@ func TestClient_WaitForIngest(t *testing.T) {
 			t.Fatal("Expected error for failed status check")
 		}
 	})
+
+	// A failed poll is not a failed scan (seen live on dev: one status call
+	// outlived the client timeout and the scan then completed).
+	pollTests := []struct {
+		name      string
+		failures  int // polls that fail before the scan reports COMPLETED
+		failWith  int // HTTP status of a failing poll
+		wantErr   bool
+		wantPolls int32
+	}{
+		{name: "polls through a few transient failures", failures: 3, failWith: http.StatusServiceUnavailable, wantPolls: 4},
+		{name: "polls through rate limiting", failures: 2, failWith: http.StatusTooManyRequests, wantPolls: 3},
+		{name: "gives up after too many failures in a row", failures: 100, failWith: http.StatusBadGateway, wantErr: true, wantPolls: maxConsecutivePollErrors},
+		{name: "fails at once on a client error", failures: 100, failWith: http.StatusUnauthorized, wantErr: true, wantPolls: 1},
+	}
+	for _, tt := range pollTests {
+		t.Run(tt.name, func(t *testing.T) {
+			var polls atomic.Int32
+			server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				if int(polls.Add(1)) <= tt.failures {
+					testutil.ErrorResponse(w, tt.failWith, "poll failed")
+					return
+				}
+				testutil.JSONResponse(t, w, http.StatusOK, model.IngestStatusResponse{
+					Data: []model.IngestStatusData{{ScanID: "scan-123", ScanStatus: "COMPLETED"}},
+				})
+			})
+			// No transport retries, so each poll is one request.
+			httpClient := httpclient.NewClient(httpclient.Config{Timeout: time.Second, DisableRetry: true})
+			client, err := NewClient(server.URL, testutil.NewTestAuthProvider("token123"), false, 0, WithHTTPClient(httpClient)) // armis:ignore cwe:798 reason:test fixture literal, not a real credential; matches existing tests in this file
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			status, err := client.WaitForIngest(context.Background(), "tenant-456", "scan-123", 5*time.Millisecond, 10*time.Second, nil)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got status %+v", status)
+				}
+			} else if err != nil || status == nil || status.ScanStatus != "COMPLETED" {
+				t.Fatalf("WaitForIngest = %+v, %v; want COMPLETED", status, err)
+			}
+			if got := polls.Load(); got != tt.wantPolls {
+				t.Errorf("polled %d times, want %d", got, tt.wantPolls)
+			}
+		})
+	}
 
 	t.Run("lowercase status handling", func(t *testing.T) {
 		server := testutil.NewTestServer(t, func(w http.ResponseWriter, _ *http.Request) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/ArmisSecurity/armis-cli/internal/cli"
 	"github.com/ArmisSecurity/armis-cli/internal/cmd/cmdutil"
+	"github.com/ArmisSecurity/armis-cli/internal/scan"
 	"github.com/spf13/cobra"
 )
 
@@ -68,6 +69,10 @@ func TestFlagCompletionsMatchValidators(t *testing.T) {
 		{"color", rootCmd, "color", []string{string(cli.ColorModeAuto), string(cli.ColorModeAlways), string(cli.ColorModeNever)}},
 		{"theme", rootCmd, "theme", []string{themeAuto, themeDark, themeLight}},
 		{"group-by", scanCmd, "group-by", validGroupBy},
+		{"bom", scanCmd, "bom", scan.BOMTypeOrder},
+		{"bom-format", scanCmd, "bom-format", scan.BOMFormats},
+		{"bom command type", bomCmd, "type", scan.BOMTypeOrder},
+		{"bom command format", bomCmd, "format", scan.BOMFormats},
 	}
 
 	for _, tt := range tests {
@@ -99,6 +104,10 @@ func TestFlagCompletionsHaveDescriptions(t *testing.T) {
 		{"color", rootCmd, "color"},
 		{"theme", rootCmd, "theme"},
 		{"group-by", scanCmd, "group-by"},
+		{"bom", scanCmd, "bom"},
+		{"bom-format", scanCmd, "bom-format"},
+		{"bom command type", bomCmd, "type"},
+		{"bom command format", bomCmd, "format"},
 	}
 
 	for _, tt := range tests {
@@ -148,4 +157,36 @@ func TestFixedCompletions(t *testing.T) {
 			t.Errorf("undescribed value %q should not carry a tab", got[1])
 		}
 	})
+}
+
+// TestScanCompletesSubcommandsAndPaths runs `armis-cli __complete scan ""`,
+// what the shell scripts call on `armis-cli scan <TAB>`. With the
+// FilterDirs directive the scripts took the first candidate (a subcommand
+// name) as the folder to list, and nothing completed.
+func TestScanCompletesSubcommandsAndPaths(t *testing.T) {
+	var out strings.Builder
+	rootCmd.SetOut(&out)
+	rootCmd.SetArgs([]string{cobra.ShellCompRequestCmd, "scan", ""})
+	t.Cleanup(func() {
+		rootCmd.SetOut(nil)
+		rootCmd.SetArgs(nil)
+	})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("__complete failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	directive := lines[len(lines)-1]
+	if directive != ":0" {
+		t.Errorf("directive = %s, want :0 (ShellCompDirectiveDefault: subcommands plus paths)", directive)
+	}
+	got := map[string]bool{}
+	for _, l := range lines[:len(lines)-1] {
+		got[stripDesc(l)] = true
+	}
+	for _, sub := range []string{"image", "repo", "sbom", "status"} {
+		if !got[sub] {
+			t.Errorf("subcommand %q missing from the completions: %q", sub, lines)
+		}
+	}
 }

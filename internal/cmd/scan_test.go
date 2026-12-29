@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"bytes"
+	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/ArmisSecurity/armis-cli/internal/scan"
 	"github.com/ArmisSecurity/armis-cli/internal/testutil"
 )
 
@@ -22,8 +25,9 @@ func TestScanCmd(t *testing.T) {
 		if scanCmd == nil {
 			t.Fatal("scanCmd should not be nil")
 		}
-		if scanCmd.Use != "scan" {
-			t.Errorf("Expected Use 'scan', got %s", scanCmd.Use)
+		// `scan <path>` is a shorthand for `scan repo <path>`.
+		if scanCmd.Use != "scan [path]" {
+			t.Errorf("Expected Use 'scan [path]', got %s", scanCmd.Use)
 		}
 	})
 
@@ -73,7 +77,7 @@ func TestScanCmd(t *testing.T) {
 		// Scan-output flags were relocated from rootCmd to scanCmd (PPSC-1009) to
 		// keep them out of non-scan command help. They must remain available to
 		// the scan subtree.
-		for _, name := range []string{"format", "no-progress", "fail-on", "exit-code", "page-limit"} {
+		for _, name := range []string{"format", "no-progress", "fail-on", "min-severity", "exit-code", "page-limit"} {
 			if flags.Lookup(name) == nil {
 				t.Errorf("Expected --%s flag on scanCmd", name)
 			}
@@ -351,11 +355,17 @@ func TestScanPersistentPreRunE(t *testing.T) {
 	originalColorFlag := colorFlag
 	originalThemeFlag := themeFlag
 	originalNoUpdateCheck := noUpdateCheck
+	originalBOMTypes := bomTypes
+	originalBOMFormat := bomFormat
+	originalBOMOutput := bomOutput
 
 	t.Cleanup(func() {
 		format = originalFormat
 		groupBy = originalGroupBy
 		sbomFormat = originalSBOMFormat
+		bomTypes = originalBOMTypes
+		bomFormat = originalBOMFormat
+		bomOutput = originalBOMOutput
 		colorFlag = originalColorFlag
 		themeFlag = originalThemeFlag
 		noUpdateCheck = originalNoUpdateCheck
@@ -521,6 +531,98 @@ func TestScanPersistentPreRunE(t *testing.T) {
 		sbomFormat = "cyclonedx"
 	})
 
+	// The --bom rows. PersistentPreRunE reads whether --bom was given from the
+	// flag's Changed state, so setBOMFlag sets it as the command line would.
+	setBOMFlag := func(t *testing.T, types []string, bomFmt, output string) {
+		t.Helper()
+		flag := scanCmd.PersistentFlags().Lookup("bom")
+		flag.Changed = true
+		bomTypes, bomFormat, bomOutput = types, bomFmt, output
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		t.Cleanup(func() {
+			flag.Changed = false
+			bomTypes, bomFormat, bomOutput = nil, scan.BOMFormatCycloneDX17, ""
+		})
+	}
+
+	t.Run("bom types are normalized in place", func(t *testing.T) {
+		setBOMFlag(t, []string{"CBOM", "aibom", "", "AIBOM"}, scan.BOMFormatCycloneDX17, "")
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(bomTypes, []string{"aibom", "cbom"}) {
+			t.Errorf("bomTypes = %v, want [aibom cbom]", bomTypes)
+		}
+	})
+
+	t.Run("bom-format is normalized to lowercase", func(t *testing.T) {
+		setBOMFlag(t, []string{"aibom"}, "CycloneDX-1.6", "")
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if bomFormat != "cyclonedx-1.6" {
+			t.Errorf("bomFormat = %q, want cyclonedx-1.6", bomFormat)
+		}
+	})
+
+	t.Run("bom without --bom leaves no types", func(t *testing.T) {
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		bomTypes, bomFormat, bomOutput = nil, scan.BOMFormatCycloneDX16, t.TempDir()
+		t.Cleanup(func() { bomFormat, bomOutput = scan.BOMFormatCycloneDX17, "" })
+		if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+			t.Fatalf("--bom-format and --bom-output without --bom must only warn, got: %v", err)
+		}
+		if bomTypes != nil {
+			t.Errorf("bomTypes = %v, want nil", bomTypes)
+		}
+	})
+
+	bomErrorRows := []struct {
+		name    string
+		types   []string
+		bomFmt  string
+		output  string
+		wantErr string
+	}{
+		{"--bom= is rejected", []string{}, scan.BOMFormatCycloneDX17, "", "--bom requires a value: one of [sbom aibom cbom all]"},
+		{"unknown bom type", []string{"xbom"}, scan.BOMFormatCycloneDX17, "", `invalid --bom value "xbom"`},
+		{"unknown bom-format", []string{"aibom"}, "cyclonedx-1.5", "", `invalid --bom-format value "cyclonedx-1.5"`},
+	}
+	for _, row := range bomErrorRows {
+		t.Run(row.name, func(t *testing.T) {
+			setBOMFlag(t, row.types, row.bomFmt, row.output)
+			err := scanCmd.PersistentPreRunE(scanCmd, []string{})
+			if err == nil || !strings.Contains(err.Error(), row.wantErr) {
+				t.Fatalf("error = %v, want it to contain %q", err, row.wantErr)
+			}
+		})
+	}
+
+	// Pairs and --bom-output are checked by scan repo and scan image only
+	// (TestScanBOMFlagErrorsStopBeforeUpload); scan status and scan sbom
+	// share this hook and ignore them.
+	bomSubcommandRows := []struct {
+		name   string
+		types  []string
+		bomFmt string
+		output string
+	}{
+		{"aibom with spdx-2.3", []string{"aibom"}, "spdx-2.3", ""},
+		{"cbom with spdx", []string{"cbom"}, "SPDX", ""},
+		{"stdout with two types", []string{"aibom", "cbom"}, scan.BOMFormatCycloneDX17, "-"},
+		{"bom-output with ..", []string{"aibom"}, scan.BOMFormatCycloneDX17, "../out"},
+	}
+	for _, row := range bomSubcommandRows {
+		t.Run(row.name+" passes the shared hook", func(t *testing.T) {
+			setBOMFlag(t, row.types, row.bomFmt, row.output)
+			if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+		})
+	}
+
 	t.Run("chains to root PreRunE", func(t *testing.T) {
 		// Test that root's color validation is called
 		format = testFormatHuman
@@ -571,6 +673,45 @@ func TestScanPersistentPreRunE(t *testing.T) {
 			}
 			if err != nil && !testutil.ContainsSubstring(err.Error(), "invalid severity level") {
 				t.Errorf("error should mention 'invalid severity level', got: %v", err)
+			}
+		})
+	})
+
+	// --min-severity is validated in PersistentPreRunE alongside --fail-on, so a
+	// typo surfaces as a flag error before auth.
+	t.Run("min-severity", func(t *testing.T) {
+		originalMinSeverity := minSeverity
+		t.Cleanup(func() { minSeverity = originalMinSeverity })
+
+		format = testFormatHuman
+		groupBy = testGroupByNone
+		colorFlag = testColorAuto
+
+		t.Run("unset passes", func(t *testing.T) {
+			minSeverity = ""
+			if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+				t.Errorf("expected no error for unset --min-severity, got: %v", err)
+			}
+		})
+
+		t.Run("lowercase accepted and normalized", func(t *testing.T) {
+			minSeverity = "high"
+			if err := scanCmd.PersistentPreRunE(scanCmd, []string{}); err != nil {
+				t.Errorf("expected lowercase --min-severity to be accepted, got: %v", err)
+			}
+			if minSeverity != "HIGH" {
+				t.Errorf("expected --min-severity normalized to HIGH, got: %q", minSeverity)
+			}
+		})
+
+		t.Run("typo returns error", func(t *testing.T) {
+			minSeverity = "HIGHT"
+			err := scanCmd.PersistentPreRunE(scanCmd, []string{})
+			if err == nil {
+				t.Error("expected error for invalid --min-severity 'HIGHT'")
+			}
+			if err != nil && !testutil.ContainsSubstring(err.Error(), "invalid --min-severity value") {
+				t.Errorf("error should mention 'invalid --min-severity value', got: %v", err)
 			}
 		})
 	})
@@ -635,7 +776,7 @@ func TestRootCmd(t *testing.T) {
 		// Scan-output flags (--format, --no-progress, --fail-on, --exit-code,
 		// --page-limit) were relocated to scanCmd (PPSC-1009) and must NOT remain
 		// root persistent flags, so they stay out of non-scan command help.
-		for _, name := range []string{"format", "no-progress", "fail-on", "exit-code", "page-limit"} {
+		for _, name := range []string{"format", "no-progress", "fail-on", "min-severity", "exit-code", "page-limit"} {
 			if flags.Lookup(name) != nil {
 				t.Errorf("--%s should be scoped to scanCmd, not rootCmd", name)
 			}
@@ -645,7 +786,8 @@ func TestRootCmd(t *testing.T) {
 	t.Run("root command has scan subcommand", func(t *testing.T) {
 		found := false
 		for _, cmd := range rootCmd.Commands() {
-			if cmd.Use == "scan" {
+			// Name(), not Use: Use carries the "[path]" argument.
+			if cmd.Name() == "scan" {
 				found = true
 				break
 			}

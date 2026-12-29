@@ -81,11 +81,11 @@ func (ki *KnowledgeMCPInstaller) EnvFilePath() string {
 func (ki *KnowledgeMCPInstaller) envSubdir() string {
 	switch ki.env {
 	case KnowledgeEnvStage:
-		return "stage"
+		return string(KnowledgeEnvStage)
 	case KnowledgeEnvDev:
-		return "dev"
+		return string(KnowledgeEnvDev)
 	default:
-		return "prod"
+		return string(KnowledgeEnvProd)
 	}
 }
 
@@ -188,7 +188,7 @@ func (ki *KnowledgeMCPInstaller) LatestSHA() (string, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return "", newGitHubStatusError(resp)
 	}
 
 	var commit struct {
@@ -208,7 +208,8 @@ func (ki *KnowledgeMCPInstaller) LatestSHA() (string, error) {
 // venv, and writes credentials from the environment.
 //
 // Returns ErrAlreadyCurrent when the recorded SHA matches the branch head and
-// force is false, so callers can report "up to date" without re-downloading.
+// force is false, so callers can report "up to date" without re-downloading;
+// the .env is still brought up to date.
 func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 	latest, err := ki.LatestSHA()
 	if err != nil {
@@ -217,6 +218,10 @@ func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 
 	if !force && ki.InstalledSHA() == latest {
 		ki.installedSHA = latest
+		// armis:ignore cwe:522 reason:delegates to writeEnvFromEnvironment which writes with 0600 permissions
+		if err := writeEnvFromEnvironment(ki.EnvFilePath()); err != nil {
+			return fmt.Errorf("writing knowledge credentials: %w", err)
+		}
 		return ErrAlreadyCurrent
 	}
 
@@ -254,6 +259,30 @@ func (ki *KnowledgeMCPInstaller) Fetch(force bool) error {
 	_ = os.WriteFile(filepath.Clean(filepath.Join(ki.pluginDir, knowledgeSHAFile)), []byte(latest), 0o600)
 
 	return nil
+}
+
+// HasCredentials reports whether the knowledge .env holds both client
+// credentials.
+func (ki *KnowledgeMCPInstaller) HasCredentials() bool {
+	return EnvFileHasCredentials(ki.EnvFilePath())
+}
+
+// SeedCredentialsFrom copies ARMIS_CLIENT_ID/ARMIS_CLIENT_SECRET from the
+// scanner's .env at scannerEnvPath into the knowledge .env when the latter has
+// neither credential of its own. Editors launch servers without the user's shell
+// exports, so the bridge only sees credentials that are in its .env (VS Code
+// loads it via envFile). An existing knowledge value is never overwritten, and
+// a missing scanner .env is not an error.
+func (ki *KnowledgeMCPInstaller) SeedCredentialsFrom(scannerEnvPath string) error {
+	src, err := parseEnvFile(scannerEnvPath)
+	if err != nil || src["ARMIS_CLIENT_ID"] == "" || src["ARMIS_CLIENT_SECRET"] == "" {
+		return nil //nolint:nilerr // no scanner credentials to copy
+	}
+	dst, _ := parseEnvFile(ki.EnvFilePath())
+	if dst["ARMIS_CLIENT_ID"] != "" || dst["ARMIS_CLIENT_SECRET"] != "" {
+		return nil
+	}
+	return WriteEnvFromValues(ki.EnvFilePath(), src["ARMIS_CLIENT_ID"], src["ARMIS_CLIENT_SECRET"])
 }
 
 // PluginKey returns the "plugin@marketplace" key Claude Code uses to identify

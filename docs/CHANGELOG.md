@@ -21,6 +21,297 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.31.0] - 2026-12-28
+
+### Added
+
+- `mcp doctor` reports whether Codex CLI runs the Armis agent hooks. Codex runs a user's hook only once the user approved its current definition; until then, or after an upgrade changed it, a pinned `Codex CLI hooks` info line says to approve it in Codex (`/hooks`). Hooks turned off in Codex, or written by an earlier version with a matcher Codex never matches, are a warning. (#411)
+
+### Fixed
+
+- The Codex CLI agent hook now runs before shell commands: it matched the tool name `shell`, but Codex calls every shell tool `Bash`, so an agent's `git commit` was never checked. Reinstalling replaces the old entry, and Codex asks the user to approve the changed hook. (#410)
+
+---
+
+## [1.30.0] - 2026-12-21
+
+### Added
+
+- The CLI reads the proxy from `~/.armis/network.env` when `HTTPS_PROXY` and `HTTP_PROXY` are not set, and only if the proxy can be reached; otherwise it connects as before, so a laptop away from the office network keeps working. `mcp doctor --network` names the file, or the unreachable proxy. With scanner plugin 1.5.0 or later, `mcp doctor --fix` saves a working system proxy in this file instead of the plugin's `.env`, so it no longer breaks the laptop off site. (PPSC-2209)
+- `install` and `uninstall` support VS Code Insiders (`vscode-insiders`), which keeps its MCP config in `Code - Insiders/User/mcp.json`. It is registered when detected, and `mcp doctor` suggests `armis-cli install` for it. (PPSC-2209)
+- `install --agent-hooks on|off` (or `ARMIS_AGENT_HOOKS`) turns the scan-before-commit/push/PR agent hooks on or off in Claude Code, Cursor, Codex CLI, Copilot CLI and Cline. Off removes only Armis entries; the choice is kept by `mcp update` and `mcp doctor --fix`. (PPSC-2209)
+- `scripts/enterprise-setup.sh` 2.0.0: works out the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the macOS settings (a PAC file is evaluated, also one found by WPAD auto-discovery, and the first proxy it lists that answers is used) and saves it in `~/.armis/network.env`; tests every host the tools need and names the problem (proxy sign-in, an untrusted TLS-inspection CA and its issuer, a block page, DNS, a firewall); configures every editor armis-cli supports; installs a private Python 3.12 without admin rights when a developer has none; passes `ARMIS_AGENT_HOOKS` through and warns when no commit gate is left; skips Knowledge in `eu1`. (PPSC-2209)
+- `scan repo --include-sbom-files` warns when SBOM components could not be reliably checked for vulnerabilities, so their findings may be missing: no CPE or purl, an unsupported package type, an invalid CPE, a Linux package without a known distribution, or no version. The warning counts them by reason and names up to five. A second warning names components whose CPEs may not describe them: several products or conflicting versions (checked against every CPE), a CPE unrelated to the package (not checked), or a CPE at another version (checked at the component's version). The exit code is unchanged, and an older server sends nothing, so nothing is printed. (#389, #390)
+- `scripts/enterprise-setup.ps1` 2.0.0, the Windows counterpart of `enterprise-setup.sh`, with the same settings, checks, JSON report and exit codes. A developer runs it without admin rights; run as SYSTEM from Intune, it configures every signed-in user. It takes the proxy from `ARMIS_PROXY`, `HTTPS_PROXY` or the Windows proxy settings (PAC files and WPAD evaluated by WinHTTP) and saves it in `%USERPROFILE%\.armis\network.env`, and it detects TLS-inspection CAs and writes a CA bundle for the tools. (#405)
+
+### Changed
+
+- A pinned plugin install (`ARMIS_MCP_VERSION` / `--plugin-version`) downloads from `codeload.github.com` without calling the GitHub API, so many machines behind one IP no longer hit its 60-requests-an-hour limit. A reached limit is now named in the error, with the reset time. (PPSC-2209)
+- `scripts/enterprise-setup.sh` now requires `ARMIS_REGION` and, with `--non-interactive`, `ARMIS_MCP_VERSION` (unless `ARMIS_ALLOW_LATEST=1`), and armis-cli 1.30.0 or later. (PPSC-2209)
+- `--region` and `ARMIS_REGION` are trimmed and lowercased and must be `us1`, `eu1` or `au1` for every command. Before, an unknown value such as `eu` or `EU1` silently used the US region. (#395)
+- `docs/ENTERPRISE-DEPLOYMENT.md` is rewritten for enterprise setup 2.0.0 on macOS and Windows. (#406)
+
+### Fixed
+
+- EU tenants' MCP servers called the US API, so every scan failed with 401 and the per-IP lockout then blocked the office. `install` and `mcp update` now write `ARMIS_REGION`, `APPSEC_API_URL` and the installer's CA variables into the plugin, Claude Code cache and Knowledge `.env` files, also when the plugin is already current, and keep the file's other lines and credentials. The region comes from `--region` / `ARMIS_REGION`, else the token exchange, else an EU `ARMIS_API_URL`, so re-running `install` fixes an existing EU laptop. (#395)
+- `mcp doctor` checks the host the MCP server calls, read from its `.env`, instead of the CLI's own host. A new "API endpoint" row names the host, the region check fails when the token's region doesn't match it, and the session check needs a session for that host. Before, it reported green on laptops whose MCP server called the wrong region. (#396)
+- VS Code and VS Code Insiders start the MCP server for developers who sign in with SSO or have not added client credentials yet: install creates the empty `.env` the entry's `envFile` names, since VS Code refuses to start a server whose `envFile` is missing. Credentials given later are added to that file. (PPSC-2209)
+- Zed gets the MCP server: `install` wrote it to `~/Library/Application Support/Zed/settings.json` on macOS and `~/.config/Zed/settings.json` on Linux, which Zed does not read. It now writes `~/.config/zed/settings.json` (Linux: `$XDG_CONFIG_HOME/zed`), and on Windows, where Zed was skipped, `%APPDATA%\Zed\settings.json`. (PPSC-2209)
+- Claude Code no longer rebuilds the MCP server's Python environment the first time it starts it. `install` now marks the environment it built as complete, so the plugin keeps it instead of downloading the dependencies again, which failed behind a proxy set only in `~/.armis/network.env`. (PPSC-2209)
+- A symlinked editor or agent config (for example one kept in a dotfiles repository) stays a symlink when install, hooks or uninstall rewrite it; the change goes to the file it points at. (PPSC-2209)
+- A pre-commit hook from `hook init` no longer blocks every commit once the plugin or armis-cli it calls has been removed (for example by an uninstall that did not remove the hook): it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Run `hook init` again in a repository to get the new hook. (PPSC-2209)
+- The direct-scan pre-commit hook (written by `hook init` when the plugin is not installed) now blocks only on findings. When the scan cannot run (no credentials, no network, a server error) it warns and lets the commit through, or blocks with `APPSEC_HOOK_STRICT=1`. Before, any scan error blocked the commit. (PPSC-2209)
+- The agent commit-gate hooks written for Cursor, Codex CLI, Copilot CLI and Cline get a 120-second time limit instead of 10, because plugin v1.5.0's gate scans the staged changes itself when the agent has not. (PPSC-2209)
+- `hook init` in a repository that already has the Armis pre-commit section now updates it (keeping the rest of the hook) instead of leaving it as it was, so a hook from an older armis-cli, or a switch to or from `--fail-open`, takes effect. (PPSC-2209)
+
+---
+
+## [1.29.0] - 2026-12-08
+
+### Added
+
+- `scan repo --project <name>` publishes the scan as a run of an Armis AppSec project. The project is created on first use as a CLI project (source `cli`) with no git integration, so any folder works, including a non-git codebase or a monorepo subfolder. Re-runs reuse the same project. Armis records the scan as a run of the project, filed under the checkout's branch, or the branch the CI variables name when the checkout is detached, and the CLI prints the run's id once the scan starts. When Armis records no run, the CLI says why: the tenant does not record CLI scans as runs yet, the project is archived or is not a CLI project, or it was deleted. A paused project still records the runs that name it. An Armis server that predates project runs records none, and the CLI prints a note saying so. CI runs publish automatically. On a developer machine publishing needs `--report`. Without `--project` a scan stays local-only, as before. (PPSC-1589)
+- `--project` names are checked before anything is uploaded: 1-64 characters, letters, digits, `.`, `_`, `-` and `/`, starting and ending with a letter or digit, and not `null`, `nil`, `none` or `undefined`. An invalid name fails with the rule it broke and a valid example. It is never trimmed or renamed. (PPSC-1589)
+- `--sync` (the default) waits for results and gates on `--fail-on`. `--async` returns once the scan is accepted and exits 0. With `--format json` it writes the scan ID and project, with the run's id, or why no run was recorded. (PPSC-1589)
+- `armis-cli scan <path>` is a shorthand for `armis-cli scan repo <path>` and takes the same flags. (PPSC-1589)
+- The GitHub Action has a `project` input. (PPSC-1589)
+- A published scan that Armis records as a project run reads its findings from the run in AppSec, so the output, `--fail-on` and the Armis UI agree, except on findings the verifier graded low or medium exploitability: as on an unpublished scan, the output and `--fail-on` leave them out unless `--include-non-exploitable` is passed, and the UI counts them as open. The project's Armis scan filters, its own over the tenant's global filters, apply on the server: a finding they suppress is left out of the output and of `--fail-on`, `--show-suppressed` shows it with its filter, JSON marks it (`suppression_info.source` `tenant` or `project`), and the human summary counts them by filter. The root `.armisignore` and inline `armis:ignore` comments still apply on top. A server that keeps no findings history for CLI runs is read as before. A recorded run's findings hold what the findings history keeps: no columns or fix proposals, OWASP titles only from a server that names them, no `is_valid` (left out of the JSON and SARIF, as the history doesn't keep it), and text within its caps. A finding's category is its type's, so one the normalizer filed under `POLICY_VIOLATION` or `UNKNOWN` gets another SARIF `ruleId` than on an unpublished scan. (PPSC-2006)
+- A recorded run never passes `--fail-on` on findings the CLI couldn't read: a failed run, a read that fails after retries or doesn't add up to the run's list and counts, and the legacy read's `409 project_run_findings` exit 2. A run whose findings are still not recorded at the scan timeout is read the legacy way once, which that 409 refuses on a server that keeps them in AppSec. When Armis kept only the 50,000 most severe of a run's findings and none matched `--fail-on`, the CLI exits 2 if a `--fail-on` level is at or below the least severe finding kept. (PPSC-2006)
+- When Armis records a published scan's run as partial, because a scanner failed, the CLI warns `Armis recorded run s_… of project p_… as partial: opengrep failed, so the findings it would have reported are missing`, and the JSON results carry `"partial": {"failed_scanners": [...]}`, with the scanners Armis names. A partial run never passes `--fail-on`: when the findings read pass it, the command exits 2 (`the scan is partial: opengrep failed, so it is not reported as passing --fail-on`). A gate the findings read fail still exits with `--exit-code`, and `--fail-on ""` only warns. Its SARIF marks the run's execution as unsuccessful (`invocations[].executionSuccessful` `false`, with a notification that names the failed scanners), and the reusable workflow then fails the job without uploading the report, whose missing findings would close their code-scanning alerts. (PPSC-2006)
+- `--debug` prints a recorded run's project scan filters, written as an `.armisignore`. (PPSC-2006)
+- A project a published scan creates gets the scan filters the scanned folder's root `.armisignore` states, so the project and the file agree: its path patterns as path excludes, its `category:` and `cwe:` lines as suppressions, and its severity lines as a minimum severity (`severity:LOW` and `severity:INFO` are a minimum of Medium) and severities to suppress. CI, `--no-input`, runs without a terminal and Use defaults leave the file as it is. Without the file, or with one that states no filter, the project uses the tenant's filters. A file that states any filter sets every kind of filter on the project: a kind it doesn't state is set to none (no minimum severity, no path excludes, nothing suppressed), not left to the tenant's. Filters a project can't take fail the run before anything is created or uploaded: more than 200 path patterns, or a pattern longer than 256 characters, with more than 32 wildcards (`*`, `?`, `[`), with a control, format or line-separator character, or one Armis can't apply as a gitignore pattern, such as one that names no path (a lone `!`, `!/`, `/` or `//`) or ends in a backslash that escapes nothing. The setup's path excludes question refuses such a pattern and asks again. An Armis server that takes no filters on a new project creates it without them, with a warning. (PPSC-2006)
+- When `--project` names a project that doesn't exist and the scan runs in a terminal (`--report`, not CI), the CLI asks first: Set up now, Use defaults or Cancel. Set up now asks, one question at a time, what the AppSec UI asks when it creates a CLI project: the minimum severity, path excludes, and findings to suppress by severity, scanner category and CWE, then the project's labels. Each filter question starts from the scanned folder's `.armisignore` (without one, the minimum severity starts at Medium), and its title notes that the answer also goes there; the labels are stored on the project only. A summary shows the settings sent to Armis and the exact changes to `.armisignore`. On Create, the project gets the answers, and `.armisignore` changes to state them: new filters appended in a marked block, filters taken out commented out in place with a marker, never deleted, and the rest of the file kept. This scan already applies them. Cancel, or Ctrl+C in a question, creates and uploads nothing and exits 130. (PPSC-2006)
+- A published scan's `--format json` results carry `project` (`project_id`, `name`, `created`, `labels`, `trigger`, `recorded`, `run_id`, `reason`), as the `--async` record does, so a pipeline can link the run. An unpublished scan's JSON is unchanged. (PPSC-2006)
+- `--branch <name>` files a published run under that branch instead of the detected one: for an exported tree, a folder that isn't a git checkout, or a CI whose variables the CLI doesn't know. It needs `--project`, and a name git would refuse as a branch fails before anything is uploaded, since Armis would refuse it. (PPSC-2006)
+- `--project-label` labels a project the run creates: repeatable or comma-separated, at most 20, each of up to 64 letters, digits and `@ # . _ : / + -`, starting with a letter, a digit, `@` or `#`, as Armis takes them. A label Armis would refuse fails before anything is uploaded, and the setup's labels question asks again. An existing project keeps its labels, and the CLI warns when the ones passed differ. `--no-input`, or `ARMIS_NO_INPUT=1`, never asks. The GitHub Action has a `project-labels` input. (PPSC-2006)
+- The reusable workflow has `project` and `project-labels` inputs, which it passes to the Action, so it can publish its scans. (PPSC-2006)
+- `scan repo --include-sbom-files N` scans up to N CycloneDX/SPDX files kept in the repository for vulnerabilities, alongside the code, and warns (without changing the exit code) when some SBOM files were skipped (#370)
+
+### Changed
+
+- `armis-cli scan <path>` now scans the folder. It used to print help and exit 0 without scanning, which passed CI steps silently. `armis-cli scan` given flags but no path now fails instead of exiting 0. (PPSC-1589)
+- CI detection now recognizes Azure Pipelines (`TF_BUILD`), AWS CodeBuild, TeamCity, Buildkite, Bamboo, Drone, Semaphore, AppVeyor, Bitrise and GoCD, and treats `CI` set to `false`, `0`, `no` or `off` as not CI. `AZURE_PIPELINES` no longer marks a CI run: no runner sets it, and Azure Pipelines is detected through `TF_BUILD`. (PPSC-1589)
+- Spinners and the upload progress bar animate only when stderr is a terminal. Otherwise each step is printed once, as in CI, instead of filling a redirected log with redraws. (PPSC-1589)
+- **`--fail-on` is a threshold.** A level now fails on itself and every level above it: `--fail-on HIGH` fails on HIGH and CRITICAL findings, where it used to fail on HIGH ones only and let CRITICAL ones pass. A list counts from its lowest level, so `HIGH,CRITICAL` and the default `CRITICAL` gate as before, and a gate can only get stricter. This applies to `scan repo`, `scan image`, `scan sbom`, `supply-chain check` (whose default `medium` now also fails on HIGH violations) and the GitHub Action. (PPSC-2006)
+- A `--project` scan on a tenant without AppSec projects, whose projects lookup answers 404, no longer fails. It warns `--project <name>: AppSec projects are not enabled for this tenant, so this scan is not published. It still runs and gates as usual.`, then runs and gates unpublished. Its JSON, with `--sync` or `--async`, carries `project` with the name and trigger, `recorded` `false`, `reason` `disabled`, and no `project_id`. It used to fail before the upload, with exit code 1. A tenant ID no tenant has still fails, at the upload. (PPSC-2006)
+
+### Fixed
+
+- A scan that fails its `--fail-on` gate with stdout piped no longer warns `failed to flush stdout before exit: sync /dev/stdout: bad file descriptor` on macOS, where flushing a pipe fails that way. (PPSC-2006)
+- `.armisignore` reads a CWE directive written as `cwe:CWE-79`, as the AppSec UI's generated `.armisignore` writes it, as well as `cwe:79`. It used to ignore such a line with a warning. (PPSC-2006)
+- `auth login` in a CI job no longer starts a browser sign-in that waits until its code expires. With client credentials set (`ARMIS_CLIENT_ID`, `ARMIS_CLIENT_SECRET`), it checks them and exits 0; without them, it fails at once and says to set them. Given `--client-id` and `--client-secret` anywhere, it checks those credentials too, instead of opening the browser with `--client-id` as the sign-in's OAuth client. A pipeline needs no login step. (PPSC-2006)
+- A scan Armis did not record as a run because it refused the branch name now says so, and that `--branch` names another, instead of printing the raw reason `invalid_branch`. (PPSC-2006)
+- A scan Armis stops (`STOPPED`) ends the command at once, with an error that says so and the server's reason. It used to be polled until `--scan-timeout` (60 minutes by default), which held a CI job for that long. (PPSC-2006)
+- The GitHub Action's `fail-on: ''` never fails, as documented. The Action used to leave an empty `fail-on` out, so the CLI gated on its default, CRITICAL. The input's default is now `CRITICAL`, so a workflow that doesn't set it gates as before. (PPSC-2006)
+- The reusable workflow's `fail-on` input defaults to `CRITICAL`, as documented and as the Action's does. It defaulted to `''`, which never fails, so a workflow that doesn't set `fail-on` passed with CRITICAL findings; it now fails on them. `fail-on: ''` still never fails on findings. (PPSC-2006)
+- The reusable workflow fails the job, whatever `fail-on` is, when the scan ends in an error (exit 1: authentication, a timeout, an API error), with incomplete results (exit 2) or cancelled, and then uploads nothing. Only the SARIF report of a scan that completed, passing `fail-on` or failing it, is uploaded to GitHub Code Scanning, kept as an artifact and posted as the PR comment. The workflow used to write an empty report in place of a missing one, which passed the job and, once uploaded, closed every open code-scanning alert; a report of incomplete results was uploaded too. A pull request from a fork, which gets no secrets, now fails the job too, instead of passing unscanned. To tell a failed gate from an error, the workflow runs the scan with `exit-code` 3. (PPSC-2006)
+- A `429 Too Many Requests` from the Armis API, whose ingest endpoints are rate-limited per client IP, is retried after the wait its `Retry-After` asks for (5 seconds when it names none), kept between 1 and 60 seconds, up to 6 times. While it waits, the CLI warns `Armis is rate-limiting requests from this machine; retrying in 30s`. The command used to fail at once, with `Rate limit exceeded` and exit code 1. (PPSC-2006)
+- Ctrl+C, or SIGTERM, while the CLI finds or creates the project `--project` names exits 130 with `Cancelled: nothing was uploaded.`, as a cancel at any other step does. It used to exit 1 with a `context canceled` error. (PPSC-2006)
+- A first-time setup keeps the path excludes in the order you give them: a pattern the root `.armisignore` already has is commented out and appended in the setup's block when that order needs it, as `*.log, !important.log` over a file that has `!important.log` does, and a repeated pattern keeps its last place, as gitignore applies it. The setup used to keep the file's lines first, so `!important.log` came before `*.log` and stopped re-including the file, and a repeat kept its first place. (PPSC-2006)
+- A first-time setup checks the change to `.armisignore` (its 1,000-line and 1 MB limits, a symlink, a file changed meanwhile) before it creates the project. A change it can't make used to be found after the project was created, leaving the project and the file apart. (PPSC-2006)
+- A path exclude is refused, by the setup's question and before a non-interactive create, when Armis can't compile its `[...]`: an unclosed `[`, or an unknown `[:class:]`. The create used to fail with the API's 422, and the setup lost its answers. (PPSC-2006)
+- A UTF-16 `.armisignore`, as Windows PowerShell 5.1 writes one with `>`, is ignored with a warning to save it as UTF-8, and a setup won't change it. It used to be read as lines full of NUL characters: a non-interactive publish failed, and a setup corrupted the file. (PPSC-2006)
+- `.armisignore` lines, and their `-- reasons`, reach the terminal without control characters, so a line can't hold a terminal escape. (PPSC-2006)
+- A create whose answer was lost after it took effect (a server error or a timeout, retried into a `409`) is this run's own when the project holds exactly the labels and filters it asked for: the CLI says it created the project, applies the setup's change to `.armisignore`, and no longer warns that the labels and filters were not applied. (PPSC-2006)
+- Branch names with non-ASCII letters, which git and Armis take (`feature/über`), are taken by `--branch` and from the checkout or the CI variables. They used to be refused, or the run was filed under no branch. Spaces, format characters and variation selectors are still refused. (PPSC-2006)
+- A tag's build is filed under no branch on CIs whose branch variable names the tag or another branch then: Travis CI, Buildkite, AppVeyor, Semaphore, Drone, Bitrise, CircleCI, Bitbucket and GitLab (`TRAVIS_TAG`, `BUILDKITE_TAG`, `APPVEYOR_REPO_TAG_NAME`, `SEMAPHORE_GIT_TAG_NAME`, `DRONE_TAG`, `BITRISE_GIT_TAG`, `CIRCLE_TAG`, `BITBUCKET_TAG`, `CI_COMMIT_TAG`). Such a run used to be filed under a branch named like the tag. (PPSC-2006)
+- A completed scan whose results come back with no entry for it is no longer reported as clean. It exits 2 (results incomplete) with an explanation. The API does this when another scan of the same folder and files finishes at about the same time, as two CI jobs on one commit can, and `--fail-on` used to pass on zero findings. (PPSC-1589)
+- A slow or failed status poll no longer fails a scan that the server completes. After a transient failure (a network error, a timeout, a server error or a 429), the CLI polls again; the fifth such failure in a row fails the command. (PPSC-1589)
+- On a server error, the error message quotes at most 1 KiB of the response body instead of up to 1 MB. (PPSC-1589)
+- `scan sbom` reports a finished scan as `completed`. Its status line was empty. (PPSC-1589)
+- When the server fails after it has started a scan, for example because it could not dispatch the scan, the CLI reports that failure and the server's reason. It used to retry, and reported the retry's refusal instead: `409 Conflict … already in status INITIATED`. When the answer to the start request is lost, the CLI says the scan may still run. (PPSC-1589)
+- When the server refuses to record a published scan as a run of its project (`invalid_project_scan`), the CLI shows the server's reason instead of its raw JSON answer. (PPSC-1589)
+- Infrastructure-as-code findings (`INFRA_AS_CODE_MISCONFIGURATION`, `POLICY_VIOLATION`) now have type `MISCONFIG`, license findings (`LICENSE_COMPLIANCE`) type `LICENSE`, and `SECRET_EXPOSURE` findings type `SECRET`. They used to come out as `SCA`, because the CLI didn't know the categories Armis serves. The `.armisignore` directives `category:iac`, `category:license` and `category:secrets` now match them, and `category:sca` no longer does. A `category:` directive now names the finding's category, as the Armis scan filters' `category` directive does: `category:sca` matches a dependency vulnerability, with or without a CVE, and `category:sast` a finding a code scanner reported, a hard-coded credential included. It used to match the CLI's own type, so `category:sast` hid dependency CVEs and `category:secrets` a code scanner's credential, which the scan filters don't (a dependency vulnerability with a CVE is still typed `VULNERABILITY`). (PPSC-2006)
+
+### Security
+
+- `--debug` no longer prints the credentials of the presigned S3 URLs the results API returns (access key id, signature, session token). It also masks secrets in the API bodies and finding JSON it dumps, as the regular output does. (PPSC-1589)
+- The GitHub Action writes its multi-line `results` output with a random delimiter. A line of scan output that read `EOF` used to end the value early, so the lines after it could set other outputs of the step. (PPSC-2006)
+
+---
+
+## [1.28.0] - 2026-11-19
+
+### Added
+
+- `scan repo`/`scan image`/`bom repo`/`bom image`: a BOM written while BOM tools failed on the server (`bom_summary.failed_tools`) now prints `BOM tools failed on the server: <tools>; <types> may be incomplete` after the BOM lines, instead of passing silently. The exit code does not change.
+- `bom repo`/`bom image`: new commands build BOMs without a security scan and download them, which takes less time than `scan repo|image --bom`. The upload, file names and `.armis` default are those of `--bom`; there is no findings report and no `--fail-on`. BOM generation must be enabled for the tenant: without it, the server refuses the request (`bom_generation_disabled`) and the command exits 1, while `scan --bom` keeps running the scan and warning per type. The ingest request carries `scan_type: "bom"`.
+- `bom repo`/`bom image`: new `--type` flag takes `sbom`, `aibom`, `cbom` or `all`, comma-separated or repeated; the default is `all`, the combined BOM. A refused pair with the default says `--type all (the default)`.
+- `bom repo`/`bom image`: new `--format` and `--output` flags take the values of `--bom-format` and `--bom-output`. A missing `--output` path that ends in `.json` is refused before upload, with a hint to use `--output -` (for one type) or a directory.
+- `bom repo`/`bom image`: exit codes are 0 when at least one BOM was written and none failed to download, 2 when no BOM was written or a built BOM could not be downloaded, 1 on errors and 130 on Ctrl+C.
+- `bom repo`/`bom image`: a server without BOM-only scans, which rejects `scan_type` with a list of values that leaves out `bom`, exits 1 with `run: armis-cli scan repo|image <target> ... --bom <types> ...`, the matching `scan --bom` command, which runs a security scan as well. It names the target, the `--tenant-id`, `--region`, `--dev`, `--scan-timeout` and `--upload-timeout` flags typed, `--include-files`, `--include-tests` or `--pull`, the format and the output directory given, and single-quotes only values a shell would read differently, for sh, bash and zsh, or for PowerShell on Windows (cmd.exe is not supported). Credentials and values from the environment are left out of the line, so it uses those of the shell it is pasted into; a value with a control character is shown as a placeholder such as `<path>`. A `scan_type` refusal whose message names `bom` exits 1 with that message instead.
+- `bom repo`: takes `--include-files` and `--include-tests`, and sends the git hints `scan repo` sends (`repo_name`, `git_sha`, `origin_sha` for a full upload of a checkout), so the BOMs name the repository and commit. `bom image`: takes `--pull` and `--tarball`, and sends `image_ref` as `scan image --bom` does.
+
+### Fixed
+
+- `scan repo`/`bom repo`: the `repo_name` git hint drops the query and fragment of an `http` or `https` origin URL, so a remote such as `https://github.com/org/repo.git?access_token=...` gives `org/repo`, not `org/repo.git?access_token=...`. Other remotes keep `?` and `#`, which git reads as part of their path.
+
+### Security
+
+- `scan repo`/`scan image`/`scan status`/`bom`: control characters, such as terminal escapes, are stripped from server text the CLI prints: an unknown scan status in the progress line, a failed scan's error, a scanner-skip reason, and every field of `scan status`. Line breaks, tabs, vertical tabs, form feeds and NEL in server text now become one space, so a multi-line error no longer runs its words together.
+- `scan repo`/`scan image` `--bom-output` and `bom repo`/`bom image` `--output`: BOM files written into the directory are now written to a temp file and renamed over the old one, as in the default `.armis`, and a symlink or non-regular file at the BOM's file name is refused, so a link committed in a scanned repository cannot redirect the write. The directory itself is still used as given, a symlinked one included. File paths given in `--sbom-output`, `--vex-output` and `--bom-output -` are written in place as before.
+
+---
+
+## [1.27.0] - 2026-11-17
+
+### Added
+
+- `scan repo`/`scan image`: new `--bom` flag downloads the BOMs Armis builds during the scan, one file per type: `sbom`, `aibom`, `cbom`, or `all` (combined), comma-separated or repeated. Files go to `.armis/<artifact>-bom-<type>.json` (`.spdx.json` for SPDX). BOM generation must be enabled for the tenant. A type the server did not build only warns; a built BOM that cannot be downloaded exits 2 unless `--fail-on` triggers first. The types are sent in the ingest API's `bom_types` field. (#358)
+- `scan repo`/`scan image`: new `--bom-format` flag selects the BOM format: `cyclonedx-1.7` (default), `cyclonedx-1.6`, `spdx-2.3`, `spdx-3.0.1`, or the aliases `cyclonedx` and `spdx`. A type with no such form, such as `cbom` with SPDX, is rejected before upload. The value is sent as typed in the ingest API's `bom_format` field. (#358)
+- `scan repo`/`scan image`: new `--bom-output` flag sets the BOM directory (default `.armis`), or `-` to write one BOM to stdout; the findings report then goes to stderr unless `--output` is set. (#358)
+- `scan image`: with `--bom`, the ingest request carries `image_ref`, the image name, or the first `RepoTags` entry of a `--tarball`'s `manifest.json`, so the BOMs name the image. (#358)
+- `install --plugin-version <x.y.z|latest>` and `ARMIS_MCP_VERSION` pin the MCP server to one release. The pin is stored in the manifest, so `mcp update` and `mcp doctor --fix` keep it until `latest` clears it. An install already at the pinned version skips the download and rewrites unless `--force` is set, and `mcp doctor` warns when the plugin is outside its pin (#363)
+- `install jetbrains --project <dir>` merges the MCP server into `<dir>/.jb-mcp.json`. A symlinked or non-regular `.jb-mcp.json` is refused (#363)
+- `install` and `uninstall` take `-f/--format json` and write one JSON document to stdout (clients, plugin, knowledge, credentials); human output stays on stderr. JSON mode implies `--non-interactive` for `install` and `--force` for `uninstall`, so CI and MDM rollouts need no prompt (#365)
+- `install --rotate-credentials` overwrites `ARMIS_CLIENT_ID` and `ARMIS_CLIENT_SECRET` from the environment in every `.env` the run manages. Other keys are kept, the write is atomic with mode 0600, and no `.env.bak` is left (#365)
+
+### Changed
+
+- `install` and `uninstall` now try every target and exit non-zero with one error naming each target, hook or plugin step that failed, instead of looking like success on a partial failure (#363, #365)
+- Build with Go 1.27.4 (pinned in `go.mod`, CI, release and lint workflows). Go 1.27.0-1.27.3 offer ML-DSA signature schemes that a Palo Alto IPS rule (threat ID 58033) drops, which made the CLI hang at the TLS handshake behind those firewalls (#364)
+- `mcp doctor --network` retries a failed handshake limited to TLS 1.2 and, if that works, reports that a middlebox is dropping the TLS 1.3 ClientHello (#364)
+- Docs: the README, FEATURES and CHANGELOG now note that BOM files are written with mode 0600 on Linux and macOS only, and that Windows PowerShell 5.1 saves redirected `--bom-output -` output as UTF-16 (#367)
+
+### Fixed
+
+- `scan image <name>`: SBOM, VEX and BOM files are now named after the image, such as `.armis/app-1.2-sbom.json` for `ghcr.io/org/app:1.2`, not after a random temporary file, so a rerun replaces them. `--tarball` still names them after the tarball file. (#358)
+- README and CI guide: the exit codes now match the CLI: `1` on an error, the `--exit-code` value (default `1`) on findings, `2` when results or a requested BOM cannot be downloaded, and `130` on Ctrl+C. (#358)
+
+### Security
+
+- `scan repo`/`scan image`: files written to the default `.armis` directory by `--sbom`, `--vex` and `--bom` are refused when `.armis` is not a plain directory, such as a symlink committed in the scanned repository, or when the file there is not a regular file. The directory is checked before upload, so no scan is created, and again at write time. Files there are written to a temp file and renamed over the old one, with mode 0600 on Linux and macOS. Paths given in `--sbom-output`, `--vex-output` and `--bom-output` are written in place. (#358)
+
+---
+
+## [1.26.0] - 2026-11-04
+
+### Added
+
+- `mcp doctor --network` reports the proxy in use and where it comes from, DNS, TCP connect, TLS handshake and the certificate issuer. When a proxy is in use it also tries a direct connection to show whether the proxy is the cause. No credentials are sent. The regular `mcp doctor` gains a "CLI network" row running the same check (#355)
+- `ARMIS_NO_SYSTEM_PROXY` ignores OS proxy settings, and `ARMIS_TLS_HANDSHAKE_TIMEOUT` raises the 10s TLS handshake limit (capped at 5m) for slow inspecting proxies (#355)
+
+### Changed
+
+- Auth, device and IdP call errors now explain "TLS handshake timeout", "proxyconnect", untrusted certificate and client-certificate-required failures. Each message names the proxy and its source and gives the matching fix, such as installing the organization's root CA, `NO_PROXY`, or asking the network team for an exemption (#355)
+
+### Security
+
+- The supply-chain proxy no longer passes an unparseable package index through. A PyPI index that is not valid JSON, or has no `files` array, now returns 502 unless fail-open is set (#354)
+
+---
+
+## [1.25.2] - 2026-11-01
+
+### Changed
+
+- Build with Go 1.27 and bump `golang.org/x/net` to 0.62.0 and `golang.org/x/text` to 0.41.0 (#351, #350)
+- Dependabot waits out a cooldown period before proposing dependency updates (#350)
+- Bumped `anchore/sbom-action/download-syft` and `actions/upload-artifact` to 7.0.2 in CI workflows (#330, #340)
+
+### Fixed
+
+- `hook init` no longer trusts a relative plugin directory when installing the pre-commit hook. A relative path would resolve inside the repository being hooked, so the repository could supply the script the hook runs; the hook now falls back to the direct `armis-cli` scan instead (#352)
+- `armis:ignore` directives in the hook installer and `install.sh` use the supported multi-CWE syntax and cover the CWEs the scanner reports (#352)
+- Lockfile normalization for the supply-chain proxy reads the file through a single open handle, so the size check and the read always see the same file, and it rejects non-regular files and files that grow past the size limit while being read (#352)
+
+---
+
+## [1.25.1] - 2026-10-25
+
+### Added
+
+- `mcp doctor` compares the scanner plugin version to the latest release, flags known bugs for the installed version (the Windows tool-call hang before plugin v1.4.2), and reads the scanner's `server.log` for tool calls from real editor sessions that never finished or were slow (#346)
+- `mcp doctor --deep` also calls the scanner's `scan_file` on a throwaway file to test the real scan path, and records the child processes (and, for Python servers on macOS and Linux, a thread dump) when a call stops answering (#346)
+- `mcp doctor --watch` follows the scanner's `server.log`, prints each tool call, and reports calls that stay open longer than `--watch-stuck-after` along with the processes the server is waiting on (#346)
+
+### Changed
+
+- `install.ps1` and `install.sh` verify signatures with the cosign bundle file and abort the install if verification fails instead of falling back to a checksum-only check; a missing bundle still falls back. `install.ps1` matches the checksum by exact filename, renames a running `armis-cli.exe` aside so upgrades work while an editor-launched MCP server holds the binary, and throws instead of calling `exit` so a failure under `irm | iex` no longer closes the caller's shell. CI now tests `install.ps1` on Windows PowerShell 5.1 and 7 (#345)
+- Bumped `github.com/mattn/go-runewidth` to 0.0.31 and `goreleaser/goreleaser-action` to 7.3.0 (#338, #342)
+
+### Fixed
+
+- `mcp doctor` no longer reports a server that hangs in a tool call as a "slow start" with antivirus advice: startup, `tools/list`, and the diagnostic tool call are timed and time-limited separately, and a hung or slow tool call gets its own diagnosis (#346)
+- `mcp doctor` shows the scanner plugin's version instead of the MCP SDK's, says why a launch shared with another editor fails, and doesn't validate client credentials the server ignores under `ARMIS_DEFAULT_AUTH_METHOD=sso` (#346)
+- `mcp doctor --deep` commits its probe file in the scratch repo so the scanner's `git diff HEAD` no longer fails with "bad revision 'HEAD'" and the changed-line scan path is exercised (#347)
+
+---
+
+## [1.25.0] - 2026-10-20
+
+### Added
+
+- `scan repo`, `scan image` and `scan sbom` accept `--min-severity` to hide findings below a severity from human, JSON and JUnit output. The filter is display-only: `--fail-on` still evaluates every finding, the summary reports how many were hidden, and a stderr warning appears when hidden findings still trip `--fail-on`. SARIF output always includes every finding and prints a stderr note, because dropping findings would make GitHub code scanning close their alerts as fixed. (#333)
+
+### Fixed
+
+- `scan repo`/`scan image`/`scan sbom`: downloaded SBOM and VEX files are now pretty-printed (2-space indent) instead of written as the backend's minified single-line JSON. Non-JSON payloads are written unchanged. (#343)
+
+---
+
+## [1.24.1] - 2026-10-07
+
+### Changed
+
+- `mcp install` now seeds the knowledge server's `.env` credentials from the scanner's `.env` (only when neither value is already set), since editors don't inherit shell exports, and prints a summary of servers, config paths, and verify steps. (#331)
+- `mcp update` reports per-server status and exits non-zero only when re-registering a supported agent fails. Knowledge failures and unsupported editors in the manifest no longer fail every later update. (#331)
+- `mcp doctor` falls back to the `armis-cli` login for credentials, checks knowledge API reachability with its own CA hint, and notes in compact output that a VS Code "registered" server may not be loaded. The support bundle now includes the scanner `server.log`, redacted. (#331)
+
+### Fixed
+
+- `mcp update` rebuilds the plugin venv at its final path after moving the old one to `.venv.old`, and restores it on failure or after an interrupted run. Errors are step-numbered with hints for Windows copy failures and TLS-inspection pip errors; failed copies of `pythonw.exe` and `venvwlauncher.exe` are ignored. (#331)
+- Added `python3.14` to the interpreter candidates for the plugin venv. (#331)
+
+---
+
+## [1.24.0] - 2026-09-23
+
+### Added
+
+- `mcp doctor` now runs a full MCP session (initialize, tools/list, a diagnostic tool call) using each editor's own config entry, checks credentials against the API, and checks that the server's Python runtime can reach the Armis API through the local proxy and TLS setup. Every failing check prints a remediation.
+- `mcp doctor` VS Code / Copilot checks: VS Code Insiders and VSCodium, profile and workspace configs, duplicate and stale entries, `chat.mcp.*` / `chat.agent.enabled` settings, Windows Group Policy (ChatMCP, ChatAgentMode), and the last error from VS Code's MCP server log.
+- `mcp doctor` Windows diagnostics: a venv whose base Python was removed, antivirus or AppLocker blocking the interpreter, slow starts, and output on stdout that corrupts the MCP stream.
+- `mcp doctor --fix`: re-registers editors, rebuilds a broken venv, and writes the system proxy to the server's `.env` when the doctor has verified it works.
+- `mcp doctor --bundle` / `--bundle-path`: writes a support zip with the report, server stderr and logs, and VS Code's MCP log. Credential values are excluded and scrubbed. (#326)
+
+### Changed
+
+- `mcp doctor`'s default output is now compact: one line per component, and one line for all healthy editors, expanding only failing or warning checks with their hints. `--verbose` restores the full per-check listing. (#327)
+- Writing credentials to the MCP server's `.env` (interactive `install`) now keeps other variables in the file, such as `HTTPS_PROXY` and `SSL_CERT_FILE`. (#326)
+
+### Fixed
+
+- `install` and `mcp doctor` parse VS Code's `mcp.json` / `settings.json` as JSONC. A file with comments, trailing commas, or a UTF-8 BOM was treated as empty, so `install` dropped the user's other MCP servers and `mcp doctor` reported the file as invalid. (#326)
+
+---
+
+## [1.23.0] - 2026-09-23
+
+### Added
+
+- `mcp doctor`: new subcommand diagnoses a broken or missing MCP setup by inspecting plugin files, credentials, editor registrations, Claude Code's plugin registry, and Codex's `config.toml`, optionally performing a live initialize handshake against each server. `install` now points users at it when credentials are configured or warnings occur. (#324)
+- `mcp update`: new subcommand reads the install manifest to update the plugin and re-register it across all previously configured editors, without requiring the user to re-specify editor names. (#324)
+
+---
+
+## [1.22.2] - 2026-09-16
+
+### Fixed
+
+- CI action: SARIF finding locations reported relative to a scanned subdirectory now match GitHub's repo-root-relative PR diff paths by path suffix instead of exact string, so findings under a subdirectory scan are no longer silently dropped from PR annotations. (#321)
+- CI action: skip the Coverage Comment and Security Scan comment-posting steps on fork PRs, where the read-only `GITHUB_TOKEN` caused them to 403 and fail otherwise-passing jobs. (#316)
+
+---
+
+## [1.22.1] - 2026-09-08
+
+### Fixed
+
+- `scan repo`/`scan image`: backend scanner-skip warnings (e.g. AI scan skipped for exceeding a file-count threshold) are now surfaced to users instead of being silently swallowed — artifact results are always fetched and the skip reason is shown both as a warning and in the scan summary. (#311)
+
+---
+
 ## [1.22.0] - 2026-08-20
 
 ### Added
@@ -705,7 +996,21 @@ Manual entries for significant releases:
 
 -->
 
-[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.22.0...HEAD
+[Unreleased]: https://github.com/ArmisSecurity/armis-cli/compare/v1.31.0...HEAD
+[1.31.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.30.0...v1.31.0
+[1.30.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.29.0...v1.30.0
+[1.29.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.28.0...v1.29.0
+[1.28.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.27.0...v1.28.0
+[1.27.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.26.0...v1.27.0
+[1.26.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.25.2...v1.26.0
+[1.25.2]: https://github.com/ArmisSecurity/armis-cli/compare/v1.25.1...v1.25.2
+[1.25.1]: https://github.com/ArmisSecurity/armis-cli/compare/v1.25.0...v1.25.1
+[1.25.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.24.1...v1.25.0
+[1.24.1]: https://github.com/ArmisSecurity/armis-cli/compare/v1.24.0...v1.24.1
+[1.24.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.23.0...v1.24.0
+[1.23.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.22.2...v1.23.0
+[1.22.2]: https://github.com/ArmisSecurity/armis-cli/compare/v1.22.1...v1.22.2
+[1.22.1]: https://github.com/ArmisSecurity/armis-cli/compare/v1.22.0...v1.22.1
 [1.22.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.21.0...v1.22.0
 [1.21.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.20.0...v1.21.0
 [1.20.0]: https://github.com/ArmisSecurity/armis-cli/compare/v1.19.0...v1.20.0

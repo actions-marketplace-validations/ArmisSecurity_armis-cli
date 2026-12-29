@@ -13,7 +13,7 @@ The pipeline consists of two jobs:
 ### 1. Build & Unit Tests
 
 - Runs on every push and pull request
-- Sets up Go 1.21
+- Sets up Go from `go.mod` (the `toolchain` line, 1.27.4)
 - Downloads dependencies
 - Runs all unit tests
 - Builds the CLI binary
@@ -109,17 +109,18 @@ Edit `.github/workflows/cli-self-scan.yml`:
 ```yaml
 - name: Run security scan (SARIF)
   run: |
+    # --fail-on MEDIUM fails on MEDIUM, HIGH and CRITICAL findings.
     armis-cli scan repo . \
       --format sarif \
-      --fail-on CRITICAL,HIGH,MEDIUM \  # Add MEDIUM here
+      --fail-on MEDIUM \
       --output armis-results.sarif
 ```
 
 ### Adding Exclusions
 
-To exclude certain paths from scans, create a `.armisignore` file in your
-repository root (gitignore-compatible syntax). Matching files are excluded
-before the upload archive is created:
+To exclude certain paths from scans, create a `.armisignore` file at the root
+of the folder you scan, the path given to `scan repo` (gitignore-compatible
+syntax). Matching files are excluded before the upload archive is created:
 
 ```text
 test/*

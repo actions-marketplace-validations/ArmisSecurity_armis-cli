@@ -52,6 +52,11 @@ type Scanner struct {
 	// so history doesn't show the throwaway temp-tarball name; empty on the
 	// direct --tarball path, where the tarball's own filename is meaningful.
 	displayName string
+	// artifactName starts the names of the SBOM, VEX and BOM files.
+	// ScanImage sets it from the image reference, so a rerun writes the same
+	// files; empty on the direct --tarball path, which names them after the
+	// tarball file.
+	artifactName string
 }
 
 // NewScanner creates a new image scanner with the given configuration.
@@ -100,6 +105,7 @@ func (s *Scanner) ScanImage(ctx context.Context, imageName string) (*model.ScanR
 	if err != nil {
 		return nil, err
 	}
+	typed := imageName
 	imageName = normalised
 
 	if !IsDockerAvailable() {
@@ -107,8 +113,9 @@ func (s *Scanner) ScanImage(ctx context.Context, imageName string) (*model.ScanR
 	}
 
 	// Record the image reference (not the throwaway temp-tarball path that
-	// ScanTarball would otherwise derive) as the scan-history label.
-	s.displayName = imageName
+	// ScanTarball would otherwise derive) as the scan-history label and the
+	// output file name.
+	s.useImageName(typed, imageName)
 
 	tmpFile, err := os.CreateTemp("", "armis-image-*.tar")
 	if err != nil {
@@ -134,6 +141,24 @@ func (s *Scanner) ScanImage(ctx context.Context, imageName string) (*model.ScanR
 	}
 
 	return s.ScanTarball(ctx, tmpFileName)
+}
+
+// imageRef returns the image_ref sent with --bom: the normalized reference
+// ScanImage keeps in displayName, or for a direct --tarball the first
+// RepoTags entry of its manifest.json; "" when there is none.
+func (s *Scanner) imageRef(ctx context.Context, tarballPath string) string {
+	if s.displayName != "" {
+		return imageRefField(s.displayName)
+	}
+	return tarballImageRef(ctx, tarballPath)
+}
+
+// useImageName records, for an image scanned by name, the normalized
+// reference as the scan-history label and image_ref, and the artifact name
+// from the reference as typed, so a tag is used only when one was given.
+func (s *Scanner) useImageName(typed, normalized string) {
+	s.displayName = normalized
+	s.artifactName = imageArtifactName(typed)
 }
 
 // ScanTarball scans a container image from a tarball file.
@@ -183,6 +208,12 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 		ingestOpts.GenerateSBOM = s.sbomVEXOpts.GenerateSBOM
 		ingestOpts.SBOMFormat = s.sbomVEXOpts.SBOMFormat
 		ingestOpts.GenerateVEX = s.sbomVEXOpts.GenerateVEX
+		if s.sbomVEXOpts.BOM != nil {
+			ingestOpts.BOMTypes = s.sbomVEXOpts.BOM.Types
+			ingestOpts.BOMFormat = s.sbomVEXOpts.BOM.Format
+			ingestOpts.ImageRef = s.imageRef(ctx, tarballPath)
+		}
+		ingestOpts.ScanType = s.sbomVEXOpts.ScanType()
 	}
 
 	scanID, err := s.client.StartIngest(ctx, ingestOpts)
@@ -203,13 +234,14 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 		styles.MutedText.Render("Scan initiated with ID:"),
 		styles.ScanID.Render(scanID))
 
-	spinner := progress.NewSpinnerWithContext(ctx, "Scanning for security issues...", s.noProgress)
+	waitMessage := s.sbomVEXOpts.WaitMessage()
+	spinner := progress.NewSpinnerWithContext(ctx, waitMessage, s.noProgress)
 	spinner.Start()
 	defer spinner.Stop()
 
 	_, err = s.client.WaitForIngest(ctx, s.tenantID, scanID, s.pollInterval, s.timeout,
 		func(status model.IngestStatusData) {
-			spinner.Update(scan.FormatScanStatus(status.ScanStatus, "Scanning for security issues..."))
+			spinner.Update(scan.FormatScanStatus(status.ScanStatus, waitMessage))
 		})
 	elapsed := spinner.GetElapsed()
 	if err != nil {
@@ -220,6 +252,11 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 	fmt.Fprintf(os.Stderr, "%s %s\n\n",
 		styles.MutedText.Render("Scan completed in"),
 		styles.Duration.Render(scan.FormatElapsed(elapsed)))
+
+	// A BOM-only scan has no findings to fetch.
+	if s.sbomVEXOpts.BOMOnly() {
+		return scan.BOMOnlyResult(ctx, s.client, s.tenantID, scanID, s.fileArtifactName(tarballPath), s.sbomVEXOpts)
+	}
 
 	fetchSpinner := progress.NewSpinnerWithContext(ctx, "Retrieving results...", s.noProgress)
 	fetchSpinner.Start()
@@ -240,28 +277,43 @@ func (s *Scanner) ScanTarball(ctx context.Context, tarballPath string) (*model.S
 		}
 	}
 	fetchSpinner.Stop()
-	if err != nil {
+	// No result entry at all is decided once the skip reason is known: a
+	// skipped scanner explains it, anything else means the results are gone.
+	noResults := errors.Is(err, api.ErrNoScanResults)
+	if err != nil && !noResults {
 		cli.PrintWarningf("Failed to retrieve results: %v", err)
 		cli.PrintWarningf("Scan completed successfully. Results are available with scan ID: %s", scanID)
 		return nil, &output.ErrResultsIncomplete{ScanID: scanID}
 	}
 
-	// Handle SBOM/VEX downloads if requested
-	if s.sbomVEXOpts != nil && (s.sbomVEXOpts.GenerateSBOM || s.sbomVEXOpts.GenerateVEX) {
-		// Extract artifact name from tarball path (remove extension)
-		artifactName := filepath.Base(tarballPath)
-		if ext := filepath.Ext(artifactName); ext != "" {
-			artifactName = artifactName[:len(artifactName)-len(ext)]
-		}
-		downloader := scan.NewSBOMVEXDownloader(s.client, s.tenantID, s.sbomVEXOpts)
-		if err := downloader.Download(ctx, scanID, artifactName); err != nil {
-			// Log warning but don't fail the scan
-			cli.PrintWarningf("%v", err)
-		}
+	// Always check artifact scan results: this surfaces scanner-skip warnings
+	// (e.g. appsec-v2 skipped for exceeding a file-count limit) even when the
+	// user didn't request SBOM/VEX generation. Download() no-ops the SBOM/VEX
+	// download steps when s.sbomVEXOpts is nil.
+	skipReason, bomFailures, err := scan.DownloadArtifacts(ctx, s.client, s.tenantID, scanID, s.fileArtifactName(tarballPath), s.sbomVEXOpts)
+	if err != nil {
+		return nil, err
+	}
+	if noResults && skipReason == "" {
+		scan.WarnNoScanResults(scanID)
+		return nil, &output.ErrResultsIncomplete{ScanID: scanID}
 	}
 
 	result := buildScanResult(scanID, findings, s.client.IsDebug(), s.includeNonExploitable)
+	result.Summary.ScannerSkipReason = skipReason
+	result.BOMFailures = bomFailures
 	return result, nil
+}
+
+// fileArtifactName starts the names of the SBOM, VEX and BOM files: the
+// name ScanImage set from the image reference, else the tarball's file name
+// without its extension.
+func (s *Scanner) fileArtifactName(tarballPath string) string {
+	if s.artifactName != "" {
+		return s.artifactName
+	}
+	name := filepath.Base(tarballPath)
+	return strings.TrimSuffix(name, filepath.Ext(name))
 }
 
 func (s *Scanner) exportImage(ctx context.Context, imageName, outputPath string) error {
@@ -432,6 +484,10 @@ func determinePullBehavior(policy string, localExists bool) (shouldPull bool, er
 // isRetryableError returns true for transient errors (timeouts, network errors,
 // 5xx server errors) and false for permanent errors (4xx, decode failures).
 func isRetryableError(err error) bool {
+	// Results may land a moment after the scan reports COMPLETED.
+	if errors.Is(err, api.ErrNoScanResults) {
+		return true
+	}
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode >= 500
@@ -498,7 +554,8 @@ func convertNormalizedFindings(normalizedFindings []model.NormalizedFinding, deb
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "\n=== DEBUG: Finding #%d JSON Marshal Error: %v ===\n\n", i+1, err)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n=== DEBUG: Finding #%d Raw JSON ===\n%s\n=== END DEBUG ===\n\n", i+1, string(rawJSON))
+				// armis:ignore cwe:532 reason:--debug dump of an API body; util.MaskForDebug redacts presigned URL credentials and masks secrets before it is printed
+				fmt.Fprintf(os.Stderr, "\n=== DEBUG: Finding #%d Raw JSON ===\n%s\n=== END DEBUG ===\n\n", i+1, util.MaskForDebug(rawJSON))
 			}
 		}
 

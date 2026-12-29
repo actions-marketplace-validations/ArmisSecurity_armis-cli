@@ -144,6 +144,13 @@ func (p *AuthProvider) Expiry() time.Time {
 // If ClientID and ClientSecret are set, uses JWT auth with the specified base URL.
 // Otherwise falls back to legacy Basic auth with Token.
 func NewAuthProvider(config AuthConfig) (*AuthProvider, error) {
+	return NewAuthProviderWithContext(context.Background(), config)
+}
+
+// NewAuthProviderWithContext creates an AuthProvider from configuration,
+// using ctx for the initial JWT token exchange so callers can bound or
+// cancel it. Otherwise behaves like NewAuthProvider.
+func NewAuthProviderWithContext(ctx context.Context, config AuthConfig) (*AuthProvider, error) {
 	p := &AuthProvider{
 		config: config,
 	}
@@ -169,8 +176,7 @@ func NewAuthProvider(config AuthConfig) (*AuthProvider, error) {
 		}
 		p.authClient = authClient
 
-		// Initial token exchange (use background context for initialization)
-		if err := p.exchangeCredentials(context.Background()); err != nil {
+		if err := p.exchangeCredentials(ctx); err != nil {
 			return nil, fmt.Errorf("failed to authenticate: %w", err)
 		}
 	} else if config.Token != "" {
@@ -492,6 +498,27 @@ type jwtClaims struct {
 	CustomerID string // maps to tenant_id
 	ExpiresAt  time.Time
 	Region     string // deployment region (optional)
+}
+
+// TokenIssuedAt returns a JWT's iat claim, or the zero time when token is not
+// a JWT or has no iat.
+func TokenIssuedAt(token string) time.Time {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}
+	}
+	// armis:ignore cwe:287 cwe:327 reason:only reads the issue time to order local sessions; no auth decision rests on it
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}
+	}
+	var data struct {
+		Iat float64 `json:"iat"`
+	}
+	if json.Unmarshal(payload, &data) != nil || data.Iat <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(data.Iat), 0)
 }
 
 // parseJWTClaims extracts claims from a JWT without signature verification.

@@ -30,9 +30,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.25"
+          go-version-file: go.mod
           cache: true
 
       - name: Install gotestsum
@@ -58,12 +58,103 @@ jobs:
 
       - name: Upload coverage artifact
         if: matrix.race == true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage
           path: |
             coverage.out
             coverage.txt
+
+  # Exercises scripts/install.ps1 end to end against a pinned release (so a bad "latest"
+  # cannot fail unrelated PRs), on both Windows PowerShell 5.1 and PowerShell 7.
+  install-script-windows:
+    name: Install script (Windows, ${{ matrix.shell }})
+    runs-on: windows-latest
+    env:
+      INSTALL_TEST_VERSION: v1.25.0
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    # A step's shell: cannot read matrix; the job-level default can.
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Fresh install, then upgrade over it
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "armis-cli-install-test"
+          .\scripts\install.ps1 -Version $env:INSTALL_TEST_VERSION -InstallDir $dir
+          & "$dir\armis-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "armis-cli --version failed after fresh install" }
+
+          .\scripts\install.ps1 -Version $env:INSTALL_TEST_VERSION -InstallDir $dir
+          & "$dir\armis-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "armis-cli --version failed after upgrade" }
+          if (Test-Path "$dir\armis-cli.exe.old*") { throw "stale armis-cli.exe.old left behind" }
+
+      - name: Invalid version is rejected without closing the shell
+        run: |
+          $message = $null
+          try { .\scripts\install.ps1 -Version "not-a-version" } catch { $message = $_.Exception.Message }
+          if ($message -notmatch "Invalid version format") { throw "expected 'Invalid version format' error, got: $message" }
+
+  # scripts/enterprise-setup.sh runs on macOS with the stock bash 3.2, so it is
+  # tested only there. The tests fake armis-cli, curl and sudo and use a temporary HOME.
+  script-tests-macos:
+    name: Script tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install bats and shellcheck
+        run: brew install bats-core shellcheck
+
+      - name: Shellcheck and bats
+        run: make test-scripts
+
+  # scripts/enterprise-setup.ps1 must run under both Windows PowerShell 5.1 and
+  # PowerShell 7. The tests fake armis-cli, the network and the registry.
+  script-tests-windows:
+    name: Script tests (Windows, ${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+
+      - name: PSScriptAnalyzer
+        run: |
+          $found = @('scripts/enterprise-setup.ps1', 'test/scripts/enterprise-setup.Tests.ps1') | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_ -Settings test/scripts/PSScriptAnalyzerSettings.psd1
+          }
+          $found | Format-Table -AutoSize -Wrap
+          if (@($found).Count) { throw "PSScriptAnalyzer reported $(@($found).Count) problem(s)" }
+
+      - name: Pester
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'test/scripts/enterprise-setup.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
 
   lint:
     uses: ./.github/workflows/reusable-lint.yml
@@ -84,6 +175,9 @@ jobs:
           path: coverage
 
       - name: Post PR comment
+        # GITHUB_TOKEN is read-only on pull_request runs triggered from a fork,
+        # so posting/updating a comment would 403 and fail the job. Skip on fork PRs.
+        if: github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           retries: 3
